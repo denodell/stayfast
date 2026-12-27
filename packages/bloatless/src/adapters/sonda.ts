@@ -125,12 +125,18 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     imports.push({ from, to, dynamic });
   }
 
+  // esbuild reads the source maps packages ship, so sizes come under a package's original files, while imports go to the file that was bundled.
+  const bundledAs = new Map<string, string[]>();
+  for (const c of report.connections) if (c.kind === 'sourcemap') bundledAs.set(c.target, [...(bundledAs.get(c.target) ?? []), c.source]);
+
   const chunks: ChunkNode[] = assets.map((a) => {
     const moduleBytes: Record<string, number> = {};
     for (const r of report.resources) {
       if (r.kind !== 'chunk') continue;
       const parents = Array.isArray(r.parent) ? r.parent : [r.parent];
-      if (parents.includes(a.name)) moduleBytes[add(r.name)] = (moduleBytes[add(r.name)] ?? 0) + r.uncompressed;
+      if (!parents.includes(a.name)) continue;
+      const files = bundledAs.get(r.name) ?? [r.name];
+      for (const file of files) moduleBytes[add(file)] = (moduleBytes[add(file)] ?? 0) + r.uncompressed / files.length;
     }
     const onDisk = resolve(root, a.name);
     // Sonda only measures brotli when its brotli option is set.

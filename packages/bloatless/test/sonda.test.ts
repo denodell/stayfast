@@ -166,3 +166,32 @@ test('findSondaReport skips the server report when neither name says which is wh
   write('other.json', 'not json', 4000);
   assert.match(findSondaReport(root, '.')!, /sonda_2\.json$/);
 });
+
+test('a package that ships its own source maps is credited with its original files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bloatless-sonda-'));
+  const esbuild = {
+    metadata: { version: '0.15.0', integration: 'esbuild' },
+    resources: [
+      { kind: 'asset', name: 'dist/main.js', type: 'script', uncompressed: 60_000, brotli: 20_000 },
+      { kind: 'chunk', name: 'src/index.js', type: 'script', uncompressed: 1000, parent: 'dist/main.js' },
+      { kind: 'chunk', name: 'node_modules/big/src/a.ts', type: 'script', uncompressed: 40_000, parent: 'dist/main.js' },
+      { kind: 'chunk', name: 'node_modules/big/src/shared.ts', type: 'script', uncompressed: 19_000, parent: 'dist/main.js' },
+    ],
+    connections: [
+      { kind: 'entrypoint', source: 'dist/main.js', target: 'src/index.js' },
+      { kind: 'import', source: 'src/index.js', target: 'node_modules/big/dist/index.js' },
+      { kind: 'import', source: 'node_modules/big/dist/index.js', target: 'node_modules/big/dist/extra.js' },
+      { kind: 'sourcemap', source: 'node_modules/big/dist/index.js', target: 'node_modules/big/src/a.ts' },
+      { kind: 'sourcemap', source: 'node_modules/big/dist/index.js', target: 'node_modules/big/src/shared.ts' },
+      { kind: 'sourcemap', source: 'node_modules/big/dist/extra.js', target: 'node_modules/big/src/shared.ts' },
+    ],
+  };
+  writeFileSync(join(root, 'report.json'), JSON.stringify(esbuild));
+  const map = sondaAdapter(root, join(root, 'report.json'));
+  assert.deepEqual(map.chunks[0]!.moduleBytes, {
+    'src/index.js': 1000,
+    'node_modules/big/dist/index.js': 49_500,
+    'node_modules/big/dist/extra.js': 9500,
+  });
+  assert.deepEqual(analyze(map).findings.map((f) => f.key), ['eager-package:node_modules/big']);
+});
