@@ -214,7 +214,7 @@ A second run with no changes comes from a cache in `node_modules/.cache/bloatles
 
 ## Requirements
 
-Node.js 20.19 or later, Sonda with its JSON report enabled, and your project's dependencies installed.
+Node.js 20.19 or later, Sonda 0.15 or later with its JSON report enabled, and your project's dependencies installed.
 
 ## License
 

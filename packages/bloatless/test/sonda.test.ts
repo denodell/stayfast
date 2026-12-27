@@ -5,12 +5,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { findSondaReport, sondaAdapter } from '../src/adapters/sonda.ts';
 import { analyze } from '../src/analyze.ts';
-import { addImportsFromSource } from '../src/adapters/source-imports.ts';
-import { mkdirSync } from 'node:fs';
 
 // A Vite-style report: index.html loads main, which imports a shared vendor file and lazily loads the editor.
 const report = {
-  metadata: { version: '0.14.0', integration: 'vite', brotli: true },
+  metadata: { version: '0.15.0', integration: 'vite', brotli: true },
   resources: [
     { kind: 'asset', name: 'dist/assets/index.js', type: 'script', uncompressed: 3000, brotli: 1000 },
     { kind: 'asset', name: 'dist/assets/vendor.js', type: 'script', uncompressed: 9000, brotli: 3000 },
@@ -60,39 +58,13 @@ test('findSondaReport picks the client report when Next.js writes one per enviro
   assert.equal(findSondaReport(root, 'missing'), undefined);
 });
 
-test('reports from Sonda 0.14.0 and older come with a note about known Sonda bugs', () => {
+test('a report from a Sonda version with known bugs is turned down', () => {
   const root = mkdtempSync(join(tmpdir(), 'bloatless-sonda-'));
-  const write = (integration: string, version: string) => {
-    writeFileSync(join(root, 'r.json'), JSON.stringify({ ...report, metadata: { ...report.metadata, integration, version } }));
-    return sondaAdapter(root, join(root, 'r.json')).notes;
+  const read = (version?: string) => {
+    writeFileSync(join(root, 'r.json'), JSON.stringify({ ...report, metadata: { ...report.metadata, version } }));
+    return () => sondaAdapter(root, join(root, 'r.json'));
   };
-  assert.match(write('esbuild', '0.14.0')[0]!, /shared chunks/);
-  assert.equal(write('angular', '0.13.2').length, 1);
-  assert.deepEqual(write('esbuild', '0.14.1'), []);
-  assert.deepEqual(write('webpack', '0.14.0'), []);
-});
-
-test('imports a report left out are read back from the source files', () => {
-  const root = mkdtempSync(join(tmpdir(), 'bloatless-src-'));
-  mkdirSync(join(root, 'src'));
-  mkdirSync(join(root, 'node_modules/lib/dist'), { recursive: true });
-  writeFileSync(join(root, 'node_modules/lib/package.json'), JSON.stringify({ name: 'lib', module: 'dist/lib.mjs' }));
-  writeFileSync(
-    join(root, 'src/main.ts'),
-    [
-      "import { a } from './a.js';",
-      "import lib from 'lib';",
-      "// import nope from './commented-out';",
-      "document.onclick = () => import('./lazy');",
-      "const notShipped = require('./missing');",
-    ].join('\n'),
-  );
-  const ids = ['src/main.ts', 'src/a.ts', 'src/lazy.ts', 'src/commented-out.ts', 'node_modules/lib/dist/lib.mjs'];
-  const imports = [{ from: 'src/main.ts', to: 'src/a.ts', dynamic: false }];
-  const added = addImportsFromSource(root, ids, imports, new Map());
-  assert.equal(added, 2);
-  assert.deepEqual(imports.slice(1), [
-    { from: 'src/main.ts', to: 'node_modules/lib/dist/lib.mjs', dynamic: false },
-    { from: 'src/main.ts', to: 'src/lazy.ts', dynamic: true },
-  ]);
+  assert.throws(read('0.14.0'), /needs Sonda 0\.15\.0 or later, and this report was made with 0\.14\.0/);
+  assert.throws(read(undefined), /made with an older version/);
+  for (const version of ['0.15.0', '0.16.2', '1.0.0']) assert.doesNotThrow(read(version));
 });

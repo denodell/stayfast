@@ -8,7 +8,6 @@ import { findInlineData, isFile, normalizeId, packageFor, pageNameFromHtml } fro
 import { analyze } from '../src/analyze.ts';
 import { explain, findFinding } from '../src/explain.ts';
 import { list } from '../src/format.ts';
-import { mask } from '../src/mask.ts';
 import { bloatless, setupHelp } from '../src/plugin.ts';
 import { preset } from '../src/preset.ts';
 import { makeMap, pkg } from './helpers.ts';
@@ -18,27 +17,6 @@ function project(pkgJson: object): string {
   writeFileSync(join(dir, 'package.json'), JSON.stringify(pkgJson));
   return dir;
 }
-
-test('mask blanks comments but not look-alikes in strings, templates and regular expressions', () => {
-  const source = [
-    "import a from 'a'; // import b from 'b'",
-    "/* import c from 'c' */ const url = 'http://x//y';",
-    'const t = `${a ? `//${"}"}` : 1} // still code`; // gone',
-    "const r = /\\/\\/[/]x/g; return /a/.test('//');",
-    'const unclosed = 1 /* runs to the end',
-  ].join('\n');
-  const masked = mask(source);
-  assert.equal(masked.length, source.length, 'positions line up with the source');
-  assert.deepEqual(masked.split('\n').map((l) => l.trimEnd()), [
-    "import a from 'a';",
-    "                        const url = 'http://x//y';",
-    'const t = `${a ? `//${"}"}` : 1} // still code`;',
-    "const r = /\\/\\/[/]x/g; return /a/.test('//');",
-    'const unclosed = 1',
-  ]);
-  assert.equal(mask('const s = `open'), 'const s = `open', 'an unclosed template is left alone');
-  assert.equal(mask("x = 'a\\'b' // c"), "x = 'a\\'b'     ");
-});
 
 test('module ids from any bundler become paths relative to the project', () => {
   const root = mkdtempSync(join(tmpdir(), 'bloatless-ids-'));

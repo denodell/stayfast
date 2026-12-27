@@ -1,7 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { ChunkNode, EntryNode, ImportEdge, ModuleMap, ModuleNode } from '../types.ts';
-import { addImportsFromSource } from './source-imports.ts';
 import { findInlineData, measureFile, moduleNode, normalizeId, pageNameFromHtml } from './shared.ts';
 
 // Reads Sonda's JSON report (https://sonda.dev/features/json-report) for frameworks bloatless can't build itself.
@@ -17,7 +16,7 @@ interface SondaReport {
     brotli?: number;
     parent?: string | string[] | null;
   }[];
-  connections: { kind: 'entrypoint' | 'import' | 'require' | 'dynamic-import' | 'sourcemap'; source: string; target: string; original?: string | null }[];
+  connections: { kind: 'entrypoint' | 'import' | 'require' | 'dynamic-import' | 'sourcemap'; source: string; target: string }[];
 }
 
 /** The newest Sonda JSON report in a folder, or the file itself. Next.js writes one per environment; the client one is measured. */
@@ -42,6 +41,11 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
   }
   if (!Array.isArray(report.resources) || !Array.isArray(report.connections)) {
     throw new Error(`${reportPath} doesn't look like a Sonda JSON report. Set format: 'json' in Sonda's options.`);
+  }
+  // Older versions leave imports out of webpack reports (filipsobol/sonda#358) and shared chunks out of esbuild and Angular ones.
+  const [major = 0, minor = 0] = String(report.metadata?.version).split('.').map(Number);
+  if (!(major > 0 || minor >= 15)) {
+    throw new Error(`Bloatless needs Sonda 0.15.0 or later, and this report was made with ${report.metadata?.version ?? 'an older version'}. Update the sonda package and build again.`);
   }
 
   // Sonda's paths are relative to the folder the build ran in, which is the project root.
@@ -70,10 +74,6 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     seen.add(key);
     imports.push({ from, to, dynamic });
   }
-
-  const original = new Map<string, string>();
-  for (const c of report.connections) if (c.kind === 'import' && c.original) original.set(c.original, id(c.target));
-  addImportsFromSource(root, [...modules.keys()], imports, original);
 
   const chunks: ChunkNode[] = assets.map((a) => {
     const moduleBytes: Record<string, number> = {};
@@ -123,26 +123,9 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     chunks,
     entries,
     hasImportGraph: imports.length > 0,
-    notes: knownIssueNotes(report.metadata),
+    notes: [],
     ...(htmlDir ? { outDir: htmlDir } : {}),
   };
-}
-
-// Known Sonda bugs. Sonda 0.14.1 hasn't been released yet, so 0.14.0 and older are treated as affected.
-const KNOWN_ISSUES: { integrations: string[]; text: string }[] = [
-  {
-    integrations: ['esbuild', 'angular'],
-    text: 'leaves shared chunks out of {integration} reports, so page sizes may be low. Sizes of the files it includes are still accurate.',
-  },
-];
-
-function knownIssueNotes(metadata: SondaReport['metadata'] | undefined): string[] {
-  if (!metadata) return [];
-  const [major = 0, minor = 0, patch = 0] = String(metadata.version).split('.').map((n) => parseInt(n, 10) || 0);
-  if (major > 0 || minor > 14 || (minor === 14 && patch > 0)) return [];
-  return KNOWN_ISSUES.filter((i) => i.integrations.includes(metadata.integration)).map(
-    (i) => `Sonda ${metadata.version} ${i.text.replace('{integration}', metadata.integration)}`,
-  );
 }
 
 /** "/" for index.html, or the entry's name from its file, such as main from dist/main.3f2a.js. */
