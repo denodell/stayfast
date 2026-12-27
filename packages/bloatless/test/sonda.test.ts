@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -87,4 +87,82 @@ test('a package imported by the entry file itself is found when the entry is a s
   const { findings } = analyze(sondaAdapter(root, join(root, 'report.json')));
   assert.deepEqual(findings.map((f) => f.key), ['eager-package:node_modules/big']);
   assert.match(findings[0]!.detail, /src\/index\.js imports it normally/);
+});
+
+// The browser loads the editor lazily, and the server imports it normally.
+const browser = {
+  resources: [
+    { kind: 'asset', name: 'dist/client/assets/index.js', type: 'script', uncompressed: 3000, brotli: 1000 },
+    { kind: 'asset', name: 'dist/client/assets/editor.js', type: 'script', uncompressed: 6000, brotli: 2000 },
+    { kind: 'chunk', name: 'src/main.js', type: 'script', uncompressed: 3000, parent: 'dist/client/assets/index.js' },
+    { kind: 'chunk', name: 'src/editor.js', type: 'script', uncompressed: 6000, parent: 'dist/client/assets/editor.js' },
+  ],
+  connections: [
+    { kind: 'entrypoint', source: 'dist/client/assets/index.js', target: 'index.html' },
+    { kind: 'import', source: 'index.html', target: 'src/main.js' },
+    { kind: 'dynamic-import', source: 'src/main.js', target: 'src/editor.js' },
+  ],
+};
+const onServer = (folder: string) => ({
+  resources: [
+    { kind: 'asset', name: `${folder}/entry.js`, type: 'script', uncompressed: 90_000, brotli: 30_000 },
+    { kind: 'chunk', name: 'src/server.js', type: 'script', uncompressed: 81_000, parent: `${folder}/entry.js` },
+    { kind: 'chunk', name: 'src/main.js', type: 'script', uncompressed: 3000, parent: `${folder}/entry.js` },
+    { kind: 'chunk', name: 'src/editor.js', type: 'script', uncompressed: 6000, parent: `${folder}/entry.js` },
+  ],
+  connections: [
+    { kind: 'entrypoint', source: `${folder}/entry.js`, target: 'src/server.js' },
+    { kind: 'import', source: 'src/server.js', target: 'src/main.js' },
+    { kind: 'import', source: 'src/server.js', target: 'src/editor.js' },
+  ],
+});
+const metadata = { version: '0.15.0', integration: 'vite' };
+const merged = (...parts: { resources: object[]; connections: object[] }[]) =>
+  JSON.stringify({ metadata, resources: parts.flatMap((p) => p.resources), connections: parts.flatMap((p) => p.connections) });
+
+test('server code in the same report as the browser build is left out', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bloatless-ssr-'));
+  const read = (...parts: Parameters<typeof merged>) => {
+    writeFileSync(join(root, 'report.json'), merged(...parts));
+    return sondaAdapter(root, join(root, 'report.json'));
+  };
+  const map = read(browser, onServer('dist/server'));
+  assert.deepEqual(analyze(map).pages, [{ name: '/', compressedBytes: 1000, rawBytes: 3000 }]);
+  assert.deepEqual(analyze(map).findings, []);
+  assert.ok(!map.modules.some((m) => m.id === 'src/server.js'));
+  assert.deepEqual(map.notes, ['Left out dist/server, which looks like server code.']);
+  assert.deepEqual(read(browser).notes, []);
+
+  // With the built page on disk, a server folder can have any name.
+  mkdirSync(join(root, 'dist/client'), { recursive: true });
+  writeFileSync(join(root, 'dist/client/index.html'), '');
+  const both = read(browser, onServer('dist/my_worker'), onServer('dist/jobs'));
+  assert.deepEqual(both.entries.map((e) => e.name), ['/']);
+  assert.deepEqual(both.notes, ['Left out dist/jobs and dist/my_worker, which look like server code.']);
+});
+
+test('a folder called server is measured when the browser build is in it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bloatless-ssr-'));
+  const inside = JSON.parse(merged(browser).replaceAll('dist/client/', 'server/public/'));
+  writeFileSync(join(root, 'report.json'), JSON.stringify(inside));
+  const map = sondaAdapter(root, join(root, 'report.json'));
+  assert.equal(map.chunks.length, 2);
+  assert.deepEqual(map.notes, []);
+});
+
+test('findSondaReport skips the server report when neither name says which is which', () => {
+  // A project folder with "client" in its name says nothing about the reports inside it.
+  const root = join(mkdtempSync(join(tmpdir(), 'bloatless-ssr-')), 'client');
+  mkdirSync(root);
+  const write = (name: string, content: string, at: number) => {
+    writeFileSync(join(root, name), content);
+    utimesSync(join(root, name), at, at);
+  };
+  write('sonda_0.json', merged(browser), 1000);
+  write('sonda_1.json', merged(onServer('dist/server')), 2000);
+  assert.match(findSondaReport(root, '.')!, /sonda_0\.json$/);
+  write('sonda_2.json', merged(browser), 3000);
+  assert.match(findSondaReport(root, '.')!, /sonda_2\.json$/);
+  write('other.json', 'not json', 4000);
+  assert.match(findSondaReport(root, '.')!, /sonda_2\.json$/);
 });

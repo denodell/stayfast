@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { list } from '../format.ts';
 import type { ChunkNode, EntryNode, ImportEdge, ModuleMap, ModuleNode } from '../types.ts';
 import { findInlineData, measureFile, moduleNode, normalizeId, pageNameFromHtml } from './shared.ts';
 
@@ -19,7 +20,7 @@ interface SondaReport {
   connections: { kind: 'entrypoint' | 'import' | 'require' | 'dynamic-import' | 'sourcemap'; source: string; target: string }[];
 }
 
-/** The newest Sonda JSON report in a folder, or the file itself. Next.js writes one per environment; the client one is measured. */
+/** The newest Sonda JSON report in a folder, or the file itself. When the browser and server builds each have a report, the browser one is measured. */
 export function findSondaReport(root: string, path: string, since = 0): string | undefined {
   const abs = resolve(root, path);
   if (!existsSync(abs)) return undefined;
@@ -29,7 +30,54 @@ export function findSondaReport(root: string, path: string, since = 0): string |
     .map((f) => join(abs, f))
     .filter((f) => statSync(f).mtimeMs >= since)
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-  return reports.find((f) => /client/.test(f)) ?? reports.find((f) => !/(server|nodejs|edge)/.test(f)) ?? reports[0];
+  const client = reports.find((f) => /client/.test(basename(f)));
+  if (client) return client;
+  const unnamed = reports.filter((f) => !/(server|nodejs|edge)/.test(basename(f)));
+  if (unnamed.length > 1) {
+    // "vite build && vite build --ssr" writes two reports with nothing in their names to tell them apart.
+    const parsed = unnamed.map(readReport);
+    const server = serverScripts(root, parsed.filter((r) => r !== undefined));
+    const browser = parsed.findIndex((r) => r && scriptsIn(r).some((s) => !server.has(s)));
+    if (browser !== -1) return unnamed[browser];
+  }
+  return unnamed[0] ?? reports[0];
+}
+
+function readReport(path: string): SondaReport | undefined {
+  try {
+    const report = JSON.parse(readFileSync(path, 'utf8'));
+    return Array.isArray(report.resources) && Array.isArray(report.connections) ? report : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const scriptsIn = (report: SondaReport) => report.resources.filter((r) => r.kind === 'asset' && r.type === 'script').map((r) => r.name);
+
+/**
+ * The scripts that run on the server. Sonda puts every Vite environment in one report without
+ * saying which script came from which, so this goes by the folder each one was written to.
+ */
+function serverScripts(root: string, reports: SondaReport[]): Set<string> {
+  const scripts = reports.flatMap(scriptsIn);
+  const pageFolders = reports
+    .flatMap((r) => r.connections)
+    .filter((c) => c.kind === 'entrypoint' && /\.html?$/.test(c.target))
+    .map((c) => findUp(dirname(resolve(root, c.source)), 'index.html', root))
+    // The project's own folder has the source index.html, not the built one.
+    .filter((d) => d !== undefined && resolve(d) !== resolve(root));
+  const besidePages = pageFolders.length ? scripts.filter((s) => pageFolders.some((d) => resolve(root, s).startsWith(d + sep))) : scripts;
+  const depth = sharedFolder(besidePages).length;
+  const browser = new Set(besidePages.filter((s) => !/^(server|ssr)$/.test(folders(s)[depth] ?? '')));
+  return new Set(scripts.filter((s) => !browser.has(s)));
+}
+
+const folders = (file: string) => file.split('/').slice(0, -1);
+
+function sharedFolder(files: string[]): string[] {
+  const [first = [], ...rest] = files.map(folders);
+  const end = first.findIndex((part, i) => rest.some((f) => f[i] !== part));
+  return end === -1 ? first : first.slice(0, end);
 }
 
 export function sondaAdapter(root: string, reportPath: string): ModuleMap {
@@ -57,15 +105,17 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     return i;
   };
 
-  const assets = report.resources.filter((r) => r.kind === 'asset' && r.type === 'script');
+  const allScripts = new Set(scriptsIn(report));
+  const server = serverScripts(root, [report]);
+  const assets = report.resources.filter((r) => r.kind === 'asset' && r.type === 'script' && !server.has(r.name));
   const assetNames = new Set(assets.map((a) => a.name));
   for (const r of report.resources) if (r.kind === 'filesystem') add(r.name);
 
-  const imports: ImportEdge[] = [];
+  let imports: ImportEdge[] = [];
   const seen = new Set<string>();
   for (const c of report.connections) {
     if (c.kind !== 'import' && c.kind !== 'require' && c.kind !== 'dynamic-import') continue;
-    if (assetNames.has(c.source) || assetNames.has(c.target)) continue;
+    if (allScripts.has(c.source) || allScripts.has(c.target)) continue;
     const from = add(c.source);
     const to = add(c.target);
     const dynamic = c.kind === 'dynamic-import';
@@ -88,6 +138,18 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     const inlineData = existsSync(onDisk) ? findInlineData(readFileSync(onDisk, 'utf8')) : [];
     return { file: a.name, moduleBytes, ...measured, ...(inlineData.length ? { inlineData } : {}) };
   });
+
+  if (server.size > 0) {
+    // Server code often imports normally what the browser loads lazily, which would look like a broken lazy load.
+    const inBrowser = new Set(chunks.flatMap((c) => Object.keys(c.moduleBytes)));
+    for (const c of report.connections) if (c.kind === 'entrypoint' && assetNames.has(c.source)) inBrowser.add(id(c.target));
+    const out = new Map<string, string[]>();
+    for (const e of imports) out.set(e.from, [...(out.get(e.from) ?? []), e.to]);
+    // A Set visits what's added to it while it's being looped over.
+    for (const from of inBrowser) for (const to of out.get(from) ?? []) inBrowser.add(to);
+    imports = imports.filter((e) => inBrowser.has(e.from));
+    for (const m of modules.keys()) if (!inBrowser.has(m)) modules.delete(m);
+  }
 
   // Sonda marks lazy chunks as entry points too.
   const lazyTargets = new Set(imports.filter((e) => e.dynamic).map((e) => e.to));
@@ -112,6 +174,8 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     for (const m of reach) for (const f of chunkOf.get(m) ?? []) initial.add(f);
     entries.push({ name: pageName(c.source, target), modules: starts, initialChunks: [...initial] });
   }
+  const top = sharedFolder([...allScripts]).length + 1;
+  const serverFolders = [...new Set([...server].map((s) => s.split('/').slice(0, top).join('/')))].sort();
   if (entries.length === 0) throw new Error('The Sonda report has no entry points.');
 
   const htmlDir = assets.map((a) => resolve(root, a.name)).map((p) => findUp(dirname(p), 'index.html', root)).find(Boolean);
@@ -124,7 +188,7 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     chunks,
     entries,
     hasImportGraph: imports.length > 0,
-    notes: [],
+    notes: server.size > 0 ? [`Left out ${list(serverFolders)}, which ${serverFolders.length === 1 ? 'looks' : 'look'} like server code.`] : [],
     ...(htmlDir ? { outDir: htmlDir } : {}),
   };
 }
