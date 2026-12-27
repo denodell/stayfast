@@ -113,7 +113,7 @@ const SETUP: Record<string, string> = {
   nuxt: "add Sonda({ format: ['html', 'json'], open: false }) from 'sonda/nuxt' to modules in nuxt.config.ts, and set sourcemap: { client: true }",
   astro: "add Sonda({ format: ['html', 'json'], open: false }) from 'sonda/astro' to integrations in astro.config.mjs, and set vite.build.sourcemap: true",
   sveltekit: "add Sonda({ format: ['html', 'json'], open: false }) from 'sonda/sveltekit' to plugins in vite.config.ts, and set build.sourcemap: true",
-  angular: "set statsJson: true and sourceMap: { scripts: true } in angular.json, and change your build script to \"ng build && sonda-angular --format=json --no-open\"",
+  angular: "set outputPath (such as \"dist/my-app\"), statsJson: true and sourceMap: { scripts: true } in angular.json, and change your build script to \"ng build && sonda-angular --format=json --no-open\"",
 };
 
 function frameworkOf(project: Project): string | undefined {

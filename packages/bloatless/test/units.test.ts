@@ -113,7 +113,7 @@ test('setup help names the steps for each framework', () => {
   const help = (deps: Record<string, string>, installed = false) => setupHelp(detectProject(project({ dependencies: deps })), installed);
   assert.match(help({ next: '16' }), /sonda\/next.*next build --webpack/);
   assert.match(help({ astro: '5' }), /sonda\/astro/);
-  assert.match(help({ '@angular/core': '21' }), /sonda-angular/);
+  assert.match(help({ '@angular/core': '21' }), /outputPath .*sonda-angular/);
   assert.match(help({ '@sveltejs/kit': '2' }), /sonda\/sveltekit/);
   assert.match(help({ vite: '7' }), /add Sonda's plugin for your bundler/);
   assert.match(help({}, true), /^Check that Sonda is set up/);
