@@ -68,3 +68,23 @@ test('a report from a Sonda version with known bugs is turned down', () => {
   assert.throws(read(undefined), /made with an older version/);
   for (const version of ['0.15.0', '0.16.2', '1.0.0']) assert.doesNotThrow(read(version));
 });
+
+test('a package imported by the entry file itself is found when the entry is a script', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bloatless-sonda-'));
+  const webpack = {
+    metadata: { version: '0.15.0', integration: 'webpack' },
+    resources: [
+      { kind: 'asset', name: 'dist/main.js', type: 'script', uncompressed: 60_000, brotli: 20_000 },
+      { kind: 'chunk', name: 'src/index.js', type: 'script', uncompressed: 1000, parent: 'dist/main.js' },
+      { kind: 'chunk', name: 'node_modules/big/index.js', type: 'script', uncompressed: 59_000, parent: 'dist/main.js' },
+    ],
+    connections: [
+      { kind: 'entrypoint', source: 'dist/main.js', target: 'src/index.js' },
+      { kind: 'import', source: 'src/index.js', target: 'node_modules/big/index.js' },
+    ],
+  };
+  writeFileSync(join(root, 'report.json'), JSON.stringify(webpack));
+  const { findings } = analyze(sondaAdapter(root, join(root, 'report.json')));
+  assert.deepEqual(findings.map((f) => f.key), ['eager-package:node_modules/big']);
+  assert.match(findings[0]!.detail, /src\/index\.js imports it normally/);
+});

@@ -102,8 +102,9 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     const target = id(c.target);
     if (lazyTargets.has(target)) continue;
     const entryChunk = chunks.find((ch) => ch.file === c.source)!;
-    let starts = imports.filter((e) => e.from === target && !e.dynamic).map((e) => e.to);
-    if (starts.length === 0) starts = target in entryChunk.moduleBytes ? [target] : rootsOf(entryChunk, imports);
+    const imported = imports.filter((e) => e.from === target && !e.dynamic).map((e) => e.to);
+    let starts = /\.html?$/.test(target) ? imported : [target];
+    if (imported.length === 0 && !(target in entryChunk.moduleBytes)) starts = rootsOf(entryChunk, imports);
     const reach = new Set(starts);
     const queue = [...starts];
     while (queue.length) for (const to of staticOut.get(queue.pop()!) ?? []) if (!reach.has(to)) (reach.add(to), queue.push(to));
