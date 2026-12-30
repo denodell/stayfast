@@ -46,7 +46,7 @@ export function bloatless(options: BloatlessOptions = {}): MeasurementPlugin {
       if (!project.deps.sonda && !options.sonda) throw new Error(setupHelp(project));
     },
     async measure(ctx) {
-      const map = readMap(ctx, options);
+      const map = await readMap(ctx, options);
       writeFileSync(join(ctx.cacheDir, MAP_FILE), JSON.stringify(map));
       const report = analyze(map);
       return {
@@ -86,7 +86,7 @@ export function loadMap(dir: string): ModuleMap | undefined {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
 }
 
-function readMap(ctx: MeasureContext, options: BloatlessOptions): ModuleMap {
+async function readMap(ctx: MeasureContext, options: BloatlessOptions): Promise<ModuleMap> {
   const project = detectProject(ctx.root, 'bloatless');
   const sonda = options.sonda ?? '.sonda';
   if (!project.deps.sonda && !options.sonda) throw new Error(setupHelp(project));

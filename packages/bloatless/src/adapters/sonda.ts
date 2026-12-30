@@ -1,8 +1,9 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { list } from '../format.ts';
 import type { ChunkNode, EntryNode, ImportEdge, ModuleMap, ModuleNode } from '../types.ts';
-import { findInlineData, measureFile, moduleNode, normalizeId, pageNameFromHtml } from './shared.ts';
+import { brotliOptions, brotliSize, findInlineData, inlinedFiles, measureFile, moduleNode, normalizeId, pageNameFromHtml } from './shared.ts';
 
 // Reads Sonda's JSON report (https://sonda.dev/features/json-report) for frameworks bloatless can't build itself.
 
@@ -19,6 +20,9 @@ interface SondaReport {
   }[];
   connections: { kind: 'entrypoint' | 'import' | 'require' | 'dynamic-import' | 'sourcemap'; source: string; target: string }[];
 }
+
+/** Node compresses on four threads unless UV_THREADPOOL_SIZE says otherwise. */
+const THREADS = 4;
 
 /** The newest Sonda JSON report in a folder, or the file itself. When the browser and server builds each have a report, the browser one is measured. */
 export function findSondaReport(root: string, path: string, since = 0): string | undefined {
@@ -91,13 +95,20 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
  * The module map for a check. Only files on some page's first load are measured, because no result uses the
  * size of the others, and compressing those would take most of a check. They're marked `unmeasured`.
  */
-export function firstLoadMap(root: string, reportPath: string): ModuleMap {
+export async function firstLoadMap(root: string, reportPath: string): Promise<ModuleMap> {
   const { map, scripts } = mapFromReport(root, reportPath);
   const firstLoad = new Set(map.entries.flatMap((e) => e.initialChunks));
+  const toMeasure: Script[] = [];
   for (const s of scripts) {
-    if (firstLoad.has(s.chunk.file)) measureScript(s);
+    if (firstLoad.has(s.chunk.file)) toMeasure.push(s);
     else s.chunk.unmeasured = true;
   }
+  // The biggest first, so it isn't still going when the rest are done. A worker holds one file in memory at a time.
+  const queue = toMeasure.sort((a, b) => b.chunk.rawBytes - a.chunk.rawBytes).values();
+  const worker = async () => {
+    for (const s of queue) await measureOnThreads(s);
+  };
+  await Promise.all(Array.from({ length: Math.min(THREADS, availableParallelism()) }, worker));
   return map;
 }
 
@@ -115,6 +126,19 @@ function measureScript({ chunk, path, hasBrotli }: Script): void {
   if (!hasBrotli) Object.assign(chunk, measureFile(path));
   const inlineData = findInlineData(readFileSync(path, 'utf8'));
   if (inlineData.length) chunk.inlineData = inlineData;
+}
+
+/** The same as measureScript, but the compression runs on other threads. */
+async function measureOnThreads({ chunk, path, hasBrotli }: Script): Promise<void> {
+  if (!path) return;
+  const file = readFileSync(path);
+  const inlined = inlinedFiles(file.toString());
+  const [compressedBytes, ...inlinedSizes] = await Promise.all([
+    hasBrotli ? chunk.compressedBytes : brotliSize(file, brotliOptions(file.length)),
+    ...inlined.map(({ data }) => brotliSize(data, brotliOptions())),
+  ]);
+  if (!hasBrotli) Object.assign(chunk, { rawBytes: file.length, compressedBytes });
+  if (inlined.length) chunk.inlineData = inlined.map(({ mime, data }, i) => ({ mime, rawBytes: data.length, compressedBytes: inlinedSizes[i]! }));
 }
 
 function mapFromReport(root: string, reportPath: string): { map: ModuleMap; scripts: Script[] } {

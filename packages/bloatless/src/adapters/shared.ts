@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { brotliCompressSync, constants } from 'node:zlib';
+import { brotliCompress, brotliCompressSync, constants } from 'node:zlib';
 import type { ChunkNode, ModuleNode, PackageRef } from '../types.ts';
 
 const realNodeModules = new Map<string, string | undefined>();
@@ -83,25 +83,30 @@ export function moduleNode(id: string, root: string): ModuleNode {
   return pkg ? { id, package: pkg } : { id };
 }
 
-/** Measure an output file the way a server would send it: brotli, max quality. */
+/** The way a server would send it: brotli, max quality. */
+export const brotliOptions = (sizeHint?: number) => ({
+  params: { [constants.BROTLI_PARAM_QUALITY]: 11, ...(sizeHint === undefined ? {} : { [constants.BROTLI_PARAM_SIZE_HINT]: sizeHint }) },
+});
+
+/** Measure an output file. */
 export function measureFile(path: string): { rawBytes: number; compressedBytes: number } {
   const buf = readFileSync(path);
-  const compressed = brotliCompressSync(buf, {
-    params: {
-      [constants.BROTLI_PARAM_QUALITY]: 11,
-      [constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
-    },
-  });
-  return { rawBytes: buf.length, compressedBytes: compressed.length };
+  return { rawBytes: buf.length, compressedBytes: brotliCompressSync(buf, brotliOptions(buf.length)).length };
+}
+
+/** The same size as brotliCompressSync gives, compressed on another thread. */
+export function brotliSize(data: Buffer, options: ReturnType<typeof brotliOptions>): Promise<number> {
+  return new Promise((done, fail) => brotliCompress(data, options, (err, out) => (err ? fail(err) : done(out.length))));
+}
+
+/** Files inlined in code as data: URLs, such as images and fonts. Small ones don't count. */
+export function inlinedFiles(code: string): { mime: string; data: Buffer }[] {
+  const urls = code.matchAll(/data:([\w.+-]+\/[\w.+-]+)(?:;[\w=.-]+)*;base64,([A-Za-z0-9+/]{1000,}={0,2})/g);
+  return [...urls].map((m) => ({ mime: m[1]!, data: Buffer.from(m[0]) }));
 }
 
 export function findInlineData(code: string): NonNullable<ChunkNode['inlineData']> {
-  const out: NonNullable<ChunkNode['inlineData']> = [];
-  for (const m of code.matchAll(/data:([\w.+-]+\/[\w.+-]+)(?:;[\w=.-]+)*;base64,([A-Za-z0-9+/]{1000,}={0,2})/g)) {
-    const raw = Buffer.from(m[0]);
-    out.push({ mime: m[1]!, rawBytes: raw.length, compressedBytes: brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }).length });
-  }
-  return out;
+  return inlinedFiles(code).map(({ mime, data }) => ({ mime, rawBytes: data.length, compressedBytes: brotliCompressSync(data, brotliOptions()).length }));
 }
 
 export function isFile(p: string): boolean {

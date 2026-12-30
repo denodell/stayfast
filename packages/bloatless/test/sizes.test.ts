@@ -2,15 +2,15 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test, type TestContext } from 'node:test';
 import zlib from 'node:zlib';
 import { sondaAdapter } from '../src/adapters/sonda.ts';
 import { bloatless, loadMap } from '../src/plugin.ts';
 
-/** A built app: index.html loads main.js and a vendor file up front, and the rest are lazy. */
-function app(lazyFiles = 1) {
+/** A built app: index.html loads main.js and a vendor file up front, and any extra files, and the rest are lazy. */
+function app({ lazyFiles = 1, extraFiles = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bloatless-sizes-'));
   mkdirSync(join(root, 'dist'));
   mkdirSync(join(root, '.sonda'));
@@ -19,6 +19,7 @@ function app(lazyFiles = 1) {
     main: `${'console.log("main");'.repeat(200)}`,
     vendor: `export const logo = "${image}";${'let v = 1;'.repeat(500)}`,
   };
+  for (let i = 0; i < extraFiles; i++) files[`extra${i}`] = `${'let e = 1;'.repeat(100)}// ${i}`;
   for (let i = 0; i < lazyFiles; i++) files[`lazy${i}`] = `export const icon = "${image}";// ${i}`;
   for (const [name, text] of Object.entries(files)) writeFileSync(join(root, `dist/${name}.js`), text);
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'app', devDependencies: { sonda: '0.15.0' } }));
@@ -32,6 +33,7 @@ function app(lazyFiles = 1) {
       { kind: 'entrypoint', source: 'dist/main.js', target: 'index.html' },
       { kind: 'import', source: 'index.html', target: 'src/main.js' },
       { kind: 'import', source: 'src/main.js', target: 'src/vendor.js' },
+      ...Object.keys(files).filter((f) => f.startsWith('extra')).map((f) => ({ kind: 'import', source: 'src/main.js', target: `src/${f}.js` })),
       ...Object.keys(files).filter((f) => f.startsWith('lazy')).map((f) => ({ kind: 'dynamic-import', source: 'src/main.js', target: `src/${f}.js` })),
     ],
   };
@@ -58,7 +60,7 @@ async function measure(root: string, extra: object = {}) {
 }
 
 test('a check only compresses the files on first load, however many lazy ones there are', async (t) => {
-  const root = app(40);
+  const root = app({ lazyFiles: 40 });
   const seen = compressions(t);
   const { map } = await measure(root);
   assert.equal(map.chunks.length, 42);
@@ -86,4 +88,32 @@ test('a check reports the sizes sondaAdapter does, and marks the files it left o
   assert.deepEqual(rest, { file: 'dist/lazy0.js', moduleBytes: lazy!.moduleBytes, rawBytes: lazy!.rawBytes, compressedBytes: lazy!.rawBytes });
   assert.ok(lazy!.inlineData && lazy!.compressedBytes < lazy!.rawBytes, 'sondaAdapter still measures every file');
   assert.ok(!all.chunks.some((c) => c.unmeasured));
+});
+
+test('files are compressed off the main thread, a few at a time', async (t) => {
+  const root = app({ extraFiles: 30 });
+  const { brotliCompress } = zlib;
+  let running = 0;
+  let most = 0;
+  const onMainThread = mock.method(zlib, 'brotliCompressSync');
+  const offThread = mock.method(zlib, 'brotliCompress', (data: Buffer, options: object, done: (err: Error | null, out: Buffer) => void) => {
+    most = Math.max(most, ++running);
+    brotliCompress(data, options, (err, out) => (running--, done(err, out)));
+  });
+  syncBuiltinESMExports();
+  t.after(() => (mock.restoreAll(), syncBuiltinESMExports()));
+  await measure(root);
+  assert.equal(onMainThread.mock.callCount(), 0);
+  assert.equal(offThread.mock.callCount(), 33);
+  // Four files, one of them with an image inlined.
+  assert.ok(most <= 5, `${most} at once`);
+  if (availableParallelism() > 1) assert.ok(most > 1);
+});
+
+test('a file that can\'t be compressed fails the check', async (t) => {
+  const root = app();
+  mock.method(zlib, 'brotliCompress', (_data: Buffer, _options: object, done: (err: Error) => void) => done(new Error('out of memory')));
+  syncBuiltinESMExports();
+  t.after(() => (mock.restoreAll(), syncBuiltinESMExports()));
+  await assert.rejects(measure(root), /out of memory/);
 });
