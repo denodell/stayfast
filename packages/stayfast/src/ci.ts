@@ -161,6 +161,10 @@ export function formatMarkdown(brand: Brand, result: VerifyResult, reason?: stri
   return lines.join('\n');
 }
 
+const MAX_PAGES = 10;
+/** GitHub asks clients to go easy on requests at the same time, so only a few. */
+const PAGES_AT_ONCE = 5;
+
 /** A GitHub REST API caller. `permission` names what the workflow needs when GitHub answers 403. */
 export function github(brand: Brand, env: NodeJS.ProcessEnv, permission: string) {
   const api = (env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, '');
@@ -171,14 +175,46 @@ export function github(brand: Brand, env: NodeJS.ProcessEnv, permission: string)
     'user-agent': `${brand.command}/${brand.version}`,
     'x-github-api-version': '2022-11-28',
   };
-  return async (method: string, path: string, payload?: object): Promise<any> => {
-    const res = await fetch(`${api}${path}`, { method, headers, body: payload ? JSON.stringify(payload) : undefined });
+  const request = async (method: string, path: string, payload?: object, signal?: AbortSignal): Promise<{ data: any; link: string }> => {
+    const res = await fetch(`${api}${path}`, { method, headers, body: payload ? JSON.stringify(payload) : undefined, signal });
     if (!res.ok) {
       const hint = res.status === 403 ? ` The workflow needs "${permission}" permission.` : '';
       throw new Error(`GitHub API ${method} ${path} returned ${res.status}.${hint}`);
     }
-    return res.json();
+    return { data: await res.json(), link: res.headers.get('link') ?? '' };
   };
+  const call = async (method: string, path: string, payload?: object): Promise<any> => (await request(method, path, payload)).data;
+
+  /**
+   * A list's pages in order, up to MAX_PAGES. When the first reply's Link header says how many there are,
+   * the rest load PAGES_AT_ONCE at a time. Without that, each page loads after the one before.
+   * Leaving the loop early cancels the pages still loading.
+   */
+  async function* pages(path: string): AsyncGenerator<any[]> {
+    const stop = new AbortController();
+    const get = (page: number) => request('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, undefined, stop.signal);
+    try {
+      const first = await get(1);
+      yield first.data;
+      const last = Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(first.link)?.[1]) || undefined;
+      const end = Math.min(last ?? MAX_PAGES, MAX_PAGES);
+      let more = last !== undefined || first.data.length === 100;
+      for (let page = 2; page <= end && more; ) {
+        const batch = Array.from({ length: last ? Math.min(PAGES_AT_ONCE, end - page + 1) : 1 }, (_, i) => get(page + i));
+        // A page that fails is reported when its turn comes, and not at all if the loop has ended by then.
+        for (const reply of batch) reply.catch(() => {});
+        for (const reply of batch) {
+          const { data } = await reply;
+          yield data;
+          more = last !== undefined || data.length === 100;
+        }
+        page += batch.length;
+      }
+    } finally {
+      stop.abort();
+    }
+  }
+  return Object.assign(call, { pages });
 }
 
 /** Update the comment posted before, or post a new one. */
@@ -187,10 +223,9 @@ async function upsertComment(brand: Brand, env: NodeJS.ProcessEnv, issue: number
   const call = github(brand, env, 'pull-requests: write');
   const marker = commentMarker(brand);
   let existing: any;
-  for (let page = 1; page <= 10 && !existing; page++) {
-    const comments: any[] = await call('GET', `/repos/${repo}/issues/${issue}/comments?per_page=100&page=${page}`);
+  for await (const comments of call.pages(`/repos/${repo}/issues/${issue}/comments`)) {
     existing = comments.find((c) => typeof c.body === 'string' && c.body.startsWith(marker));
-    if (comments.length < 100) break;
+    if (existing) break;
   }
   const saved = existing
     ? await call('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body })
