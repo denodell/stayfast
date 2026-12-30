@@ -131,6 +131,8 @@ The `bloatless-mcp` command, which comes with the `bloatless` package, is an MCP
 }
 ```
 
+Tool calls run one at a time in a second process, so the server still answers your agent during a long build. When your agent cancels a call or disconnects, the build, the tests and Chrome stop, and the temporary git worktree is deleted.
+
 The repo also has an [agent skill](https://github.com/denodell/stayfast/blob/main/skills/bloatless/SKILL.md) with the loop the agent follows. It picks the top finding, makes one change and runs `verify`. Then a second agent reviews the change, and the first agent only commits it when both pass.
 
 `bloatless review 1` writes the prompt for that second agent: the finding the change set out to fix, the `verify` receipt, the change itself, and the risks to check, such as a lazy load that makes a click slower. The second agent starts with none of the first agent's context, so it judges the change by what's in the prompt.

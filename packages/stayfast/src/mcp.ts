@@ -6,6 +6,7 @@ import { prepareReview } from './review.ts';
 import { resolveConfig, type Runtime } from './runtime.ts';
 import { verify } from './verify.ts';
 import { measureCurrent, quickPlugins } from './versions.ts';
+import { runWorker, stopWithServer, toolCalls, workerFolder, type Message } from './worker.ts';
 
 /**
  * A small MCP server over Stayfast. It speaks JSON-RPC 2.0, one message per line,
@@ -93,19 +94,13 @@ export function toolsFor(runtime: Runtime) {
   return [...builtIn, ...extra];
 }
 
-interface Message {
-  jsonrpc: '2.0';
-  id?: string | number | null;
-  method?: string;
-  params?: any;
-}
-
 export interface Server {
   /** Handle one incoming message. Resolves to the reply, or undefined for notifications. */
   handle(message: Message): Promise<object | undefined>;
 }
 
-export function createServer(runtime: Runtime, defaultFolder = process.cwd()): Server {
+/** onStatus hears about each step of a tool call. When it throws, the call stops there. */
+export function createServer(runtime: Runtime, defaultFolder = process.cwd(), onStatus: (message: string) => void = () => {}): Server {
   const { brand } = runtime;
   // Builds use one cache folder per project, so run tool calls one at a time.
   let queue: Promise<unknown> = Promise.resolve();
@@ -121,13 +116,13 @@ export function createServer(runtime: Runtime, defaultFolder = process.cwd()): S
     const plugins = quickPlugins(config);
     switch (name) {
       case 'check': {
-        const now = await measureCurrent(project.root, { brand, config, plugins });
+        const now = await measureCurrent(project.root, { brand, config, plugins, onStatus });
         const findings = numberedFindings(now, plugins).map(({ n, plugin, finding }) => ({ n, plugin: plugin.id, ...finding }));
         return { text: formatCheck(brand, now, plugins, { all: Boolean(args?.all) }), structured: { results: now.results, findings } };
       }
       case 'explain': {
         if (args?.finding === undefined) return { text: 'Pass finding: a number from check, an id or words from its title.', isError: true };
-        const now = await measureCurrent(project.root, { brand, config, plugins });
+        const now = await measureCurrent(project.root, { brand, config, plugins, onStatus });
         const x = await explainFinding(project.root, brand, config, now, plugins, String(args.finding));
         if (!x) return { text: `No finding matches "${args.finding}". Call check to list them.`, isError: true };
         return { text: formatExplanation(x), structured: x };
@@ -136,6 +131,7 @@ export function createServer(runtime: Runtime, defaultFolder = process.cwd()): S
         const result = await verify(project.root, {
           brand,
           config,
+          onStatus,
           ...(typeof args?.base === 'string' ? { base: args.base } : {}),
           ...(args?.tests === false ? { tests: false } : {}),
           ...(args?.types === false ? { types: false } : {}),
@@ -148,6 +144,7 @@ export function createServer(runtime: Runtime, defaultFolder = process.cwd()): S
         const packet = await prepareReview(project.root, {
           brand,
           config,
+          onStatus,
           ...(args?.finding !== undefined ? { finding: String(args.finding) } : {}),
           ...(typeof args?.base === 'string' ? { base: args.base } : {}),
           ...(args?.nightly === true ? { nightly: true } : {}),
@@ -158,7 +155,7 @@ export function createServer(runtime: Runtime, defaultFolder = process.cwd()): S
         const extra = runtime.commands?.find((c) => c.name === name);
         if (!extra) throw new RpcError(-32602, `Unknown tool: ${name}`);
         if (extra.target && typeof args?.target !== 'string') return { text: `Pass target: ${extra.target.description}`, isError: true };
-        const result = await extra.run({ root: project.root, ...(typeof args?.target === 'string' ? { target: args.target } : {}), config, status: () => {} });
+        const result = await extra.run({ root: project.root, ...(typeof args?.target === 'string' ? { target: args.target } : {}), config, status: onStatus });
         return { text: result.text, ...(result.data ? { structured: result.data as object } : {}), isError: (result.exitCode ?? 0) !== 0 };
       }
     }
@@ -216,12 +213,22 @@ class RpcError extends Error {
   }
 }
 
-/** The stdio transport: one JSON-RPC message per line in, one per line out. Anything else goes to stderr. */
+/**
+ * The stdio transport: one JSON-RPC message per line in, one per line out. Anything else goes to stderr.
+ * Tool calls run in a second process, so the server still answers while one runs, and a call stops
+ * when it's cancelled or the client disconnects.
+ */
 export function serveStdio(runtime: Runtime, folder = process.cwd()): void {
+  const forServer = workerFolder();
+  if (forServer !== undefined) {
+    runWorker(createServer(runtime, forServer, stopWithServer()).handle);
+    return;
+  }
   const server = createServer(runtime, resolve(folder));
+  const calls = toolCalls(resolve(folder), server.handle);
   // Builds send stdout to stderr while they run, so keep the real stdout for replies.
   const stdoutWrite = process.stdout.write.bind(process.stdout);
-  const write = (msg: object) => stdoutWrite(JSON.stringify(msg) + '\n');
+  const write = (json: string) => stdoutWrite(json + '\n');
   // Builds and test runners sometimes log with console.log. Keep that off stdout.
   console.log = (...args: unknown[]) => process.stderr.write(args.map(String).join(' ') + '\n');
   console.info = console.log;
@@ -233,19 +240,27 @@ export function serveStdio(runtime: Runtime, folder = process.cwd()): void {
     try {
       msg = JSON.parse(line);
     } catch {
-      write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
       return;
     }
     for (const m of Array.isArray(msg) ? msg : [msg]) {
-      const p = server.handle(m).then((reply) => {
-        if (reply) write(reply);
+      if (m?.method === 'notifications/cancelled') calls.cancel(m.params?.requestId);
+      const isCall = m?.jsonrpc === '2.0' && m.method === 'tools/call' && m.id !== undefined && m.id !== null;
+      const reply = isCall ? calls.run(m) : server.handle(m).then((r) => r && JSON.stringify(r));
+      const p = reply.then((json) => {
+        if (json) write(json);
       });
       pending.add(p);
       p.finally(() => pending.delete(p));
     }
   });
-  lines.on('close', async () => {
+  const leave = async () => {
+    await calls.close();
     await Promise.allSettled(pending);
     process.exit(0);
-  });
+  };
+  lines.on('close', leave);
+  // A client that crashed can't be written to, and its end of stdin may still be open elsewhere.
+  process.stdout.on('error', leave);
+  process.stderr.on('error', () => {});
 }
