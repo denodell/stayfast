@@ -80,7 +80,44 @@ function sharedFolder(files: string[]): string[] {
   return end === -1 ? first : first.slice(0, end);
 }
 
+/** The module map for a Sonda report, with the size of every file. */
 export function sondaAdapter(root: string, reportPath: string): ModuleMap {
+  const { map, scripts } = mapFromReport(root, reportPath);
+  for (const s of scripts) measureScript(s);
+  return map;
+}
+
+/**
+ * The module map for a check. Only files on some page's first load are measured, because no result uses the
+ * size of the others, and compressing those would take most of a check. They're marked `unmeasured`.
+ */
+export function firstLoadMap(root: string, reportPath: string): ModuleMap {
+  const { map, scripts } = mapFromReport(root, reportPath);
+  const firstLoad = new Set(map.entries.flatMap((e) => e.initialChunks));
+  for (const s of scripts) {
+    if (firstLoad.has(s.chunk.file)) measureScript(s);
+    else s.chunk.unmeasured = true;
+  }
+  return map;
+}
+
+/** A script the build wrote. Until it's measured, its chunk has the sizes in Sonda's report. */
+interface Script {
+  chunk: ChunkNode;
+  /** The file, if it's still there. */
+  path?: string;
+  /** Sonda only measures brotli when its brotli option is set. */
+  hasBrotli: boolean;
+}
+
+function measureScript({ chunk, path, hasBrotli }: Script): void {
+  if (!path) return;
+  if (!hasBrotli) Object.assign(chunk, measureFile(path));
+  const inlineData = findInlineData(readFileSync(path, 'utf8'));
+  if (inlineData.length) chunk.inlineData = inlineData;
+}
+
+function mapFromReport(root: string, reportPath: string): { map: ModuleMap; scripts: Script[] } {
   let report: SondaReport;
   try {
     report = JSON.parse(readFileSync(reportPath, 'utf8'));
@@ -138,11 +175,12 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
       const files = bundledAs.get(r.name) ?? [r.name];
       for (const file of files) moduleBytes[add(file)] = (moduleBytes[add(file)] ?? 0) + r.uncompressed / files.length;
     }
-    const onDisk = resolve(root, a.name);
-    // Sonda only measures brotli when its brotli option is set.
-    const measured = a.brotli ? { rawBytes: a.uncompressed, compressedBytes: a.brotli } : existsSync(onDisk) ? measureFile(onDisk) : { rawBytes: a.uncompressed, compressedBytes: a.gzip ?? a.uncompressed };
-    const inlineData = existsSync(onDisk) ? findInlineData(readFileSync(onDisk, 'utf8')) : [];
-    return { file: a.name, moduleBytes, ...measured, ...(inlineData.length ? { inlineData } : {}) };
+    return { file: a.name, moduleBytes, rawBytes: a.uncompressed, compressedBytes: a.brotli || (a.gzip ?? a.uncompressed) };
+  });
+
+  const scripts = chunks.map((chunk, i): Script => {
+    const path = resolve(root, chunk.file);
+    return { chunk, hasBrotli: Boolean(assets[i]!.brotli), ...(existsSync(path) ? { path } : {}) };
   });
 
   if (server.size > 0) {
@@ -185,7 +223,7 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
   if (entries.length === 0) throw new Error('The Sonda report has no entry points.');
 
   const htmlDir = assets.map((a) => resolve(root, a.name)).map((p) => findUp(dirname(p), 'index.html', root)).find(Boolean);
-  return {
+  const map: ModuleMap = {
     version: 1,
     bundler: report.metadata?.integration ?? 'unknown',
     root,
@@ -197,6 +235,7 @@ export function sondaAdapter(root: string, reportPath: string): ModuleMap {
     notes: server.size > 0 ? [`Left out ${list(serverFolders)}, which ${serverFolders.length === 1 ? 'looks' : 'look'} like server code.`] : [],
     ...(htmlDir ? { outDir: htmlDir } : {}),
   };
+  return { map, scripts };
 }
 
 /** "/" for index.html, or the entry's name from its file, such as main from dist/main.3f2a.js. */
