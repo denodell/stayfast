@@ -167,6 +167,9 @@ async function measureIn(
         journeys: config.journeys,
         runs: exact ? 1 : 5,
         cacheDir: pluginDir,
+        // Beside the artifacts folder, in the project's own cache even when a commit is measured in a worktree.
+        sharedDir: join(artifactDir, '../../shared', plugin.id),
+        ...(options.noCache ? { fresh: true } : {}),
         status,
       });
     }

@@ -86,6 +86,13 @@ export interface MeasureContext {
   runs: number;
   /** A folder the plugin can write artifacts to, kept with the cached measurement. */
   cacheDir: string;
+  /**
+   * A folder for anything the plugin can use again when it measures another version of this project. It may not
+   * exist yet, and other runs can read and write it at the same time, so don't trust what's in it to be complete.
+   */
+  sharedDir?: string;
+  /** True with --no-cache: write to sharedDir, but don't use what earlier runs left there. */
+  fresh?: boolean;
   status(message: string): void;
 }
 
