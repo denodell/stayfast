@@ -56,8 +56,9 @@ export function soak(options: SoakPluginOptions = {}): MeasurementPlugin {
           const page = await context.newPage();
           try {
             if (options.clock !== false) await soakTest.installSoakClock(page);
+            const wait = options.clock === false ? undefined : waitOnClock(page);
             await page.goto(new URL(journey.page, ctx.url).href);
-            const result = await soakTest.measureSoak(page, () => runSteps(page, journey), {
+            const result = await soakTest.measureSoak(page, () => runSteps(page, journey, wait), {
               label: journey.name,
               ...(options.passes ? { passes: options.passes } : {}),
               ...(options.warmup !== undefined ? { warmup: options.warmup } : {}),
@@ -101,8 +102,60 @@ export function subjectOf(journey: Journey): Subject {
   return { kind: 'flow', key: journey.name, label: journey.name };
 }
 
+/**
+ * A wait step for a page on the soak clock, which is paused while a journey runs. Moves the clock
+ * forward, so the app's timers fire, then gives work the clock doesn't drive up to the same time
+ * to finish: requests, animations, scrolling and media. Nothing shows when a worker or a socket
+ * is done, so a page with one open gets the whole wait.
+ */
+export function waitOnClock(page: Page): (ms: number) => Promise<void> {
+  const open = new Set<unknown>();
+  page.on('request', (r) => open.add(r));
+  page.on('requestfinished', (r) => open.delete(r));
+  page.on('requestfailed', (r) => open.delete(r));
+  page.on('worker', (w) => open.add(w.on('close', () => open.delete(w))));
+  page.on('websocket', (s) => open.add(s.on('close', () => open.delete(s))));
+  return async (ms) => {
+    await page.clock.runFor(ms);
+    const until = performance.now() + ms;
+    // Quiet twice, with a frame drawn in between, because one request or animation often starts the next.
+    for (let quiet = 0; performance.now() < until; ) {
+      quiet = open.size || (await playing(page)) ? 0 : quiet + 1;
+      if (quiet === 2) break;
+      // A page that has stopped drawing never gets to its next frame.
+      const scrolled = await Promise.race([page.evaluate(nextFrame).catch(() => false), new Promise((done) => setTimeout(done, 1000).unref())]);
+      if (scrolled) quiet = 0;
+    }
+  };
+}
+
+/** Whether any frame of the page has something playing. A page that's navigating can't say, so it counts as playing. */
+async function playing(page: Page): Promise<boolean> {
+  const frames = await Promise.all(page.frames().map((frame) => frame.evaluate(isPlaying).catch(() => true)));
+  return frames.includes(true);
+}
+
+/** Runs in the page. Looks for animations, audio and video that will end. getAnimations leaves out the ones inside a shadow root. */
+export function isPlaying(): boolean {
+  const ends = (a: Animation) => a.playState === 'running' && a.timeline === document.timeline && a.effect?.getComputedTiming().endTime !== Infinity;
+  const within = (root: Document | ShadowRoot): boolean =>
+    root.getAnimations().some(ends) ||
+    [...root.querySelectorAll('*')].some((el) => (el instanceof HTMLMediaElement && !el.paused && !el.ended && !el.loop) || (el.shadowRoot !== null && within(el.shadowRoot)));
+  return within(document);
+}
+
+/** Runs in the page. Waits for the next frame, and returns true if anything scrolled. The app's requestAnimationFrame is on the paused clock, so this uses a 1 ms animation. */
+async function nextFrame(): Promise<boolean> {
+  let scrolled = false;
+  const onScroll = () => (scrolled = true);
+  document.addEventListener('scroll', onScroll, true);
+  await document.documentElement.animate(null, 1).finished;
+  document.removeEventListener('scroll', onScroll, true);
+  return scrolled;
+}
+
 /** Runs a journey's steps with Playwright, the way Jankless runs them with Puppeteer. */
-export async function runSteps(page: Page, journey: Journey): Promise<void> {
+export async function runSteps(page: Page, journey: Journey, wait = (ms: number) => page.waitForTimeout(ms)): Promise<void> {
   for (const step of journey.steps) {
     switch (step.action) {
       case 'click':
@@ -119,7 +172,7 @@ export async function runSteps(page: Page, journey: Journey): Promise<void> {
         await page.keyboard.press(step.key);
         break;
       case 'wait':
-        await page.waitForTimeout(step.ms);
+        await wait(step.ms);
         break;
     }
   }

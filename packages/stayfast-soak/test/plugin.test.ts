@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { Journey, MeasureContext } from 'stayfast';
 import type { Page } from '@playwright/test';
 import type { SoakResult } from 'playwright-soak-test';
-import { briefOf, findingOf, leakPerPass, pick, runSteps, slug, soak, valuesOf } from '../src/plugin.ts';
+import { briefOf, findingOf, isPlaying, leakPerPass, pick, runSteps, slug, soak, valuesOf } from '../src/plugin.ts';
 
 const saved = () => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures/leak.json'), 'utf8')) as { result: SoakResult; report: string };
 const leak = () => saved().result;
@@ -144,4 +144,38 @@ test('the plugin soaks loop journeys at night, against a budget of no leaks', as
   mkdirSync(join(root, 'cache/soak'), { recursive: true });
   writeFileSync(join(root, 'cache/soak/Open_and_close_the_drawer.json'), JSON.stringify(saved()));
   assert.match((await plugin.explain!(finding, ctx))!.detail!, /Memory leak detected/);
+});
+
+test('only things that end are waited for', () => {
+  const page = globalThis as unknown as { document?: unknown; HTMLMediaElement?: unknown };
+  class Media {
+    shadowRoot = null;
+    paused = false;
+    ended = false;
+    loop = false;
+    constructor(state = {}) {
+      Object.assign(this, state);
+    }
+  }
+  const time = {};
+  const animation = (state = {}) => ({ playState: 'running', timeline: time, effect: { getComputedTiming: () => ({ endTime: 200 }) }, ...state });
+  const root = (animations: unknown[], elements: unknown[] = []) => ({ timeline: time, getAnimations: () => animations, querySelectorAll: () => elements });
+  const playing = (animations: unknown[], elements?: unknown[]) => {
+    page.document = root(animations, elements);
+    return isPlaying();
+  };
+  page.HTMLMediaElement = Media;
+  try {
+    assert.equal(playing([]), false);
+    assert.equal(playing([animation()]), true);
+    assert.equal(playing([animation({ playState: 'finished' }), animation({ playState: 'paused' })]), false);
+    assert.equal(playing([animation({ effect: { getComputedTiming: () => ({ endTime: Infinity }) } })]), false, 'a spinner');
+    assert.equal(playing([animation({ timeline: {} })]), false, 'an animation tied to scrolling');
+    assert.equal(playing([], [{ shadowRoot: root([], [{ shadowRoot: root([animation()]) }]) }]), true, 'inside nested shadow roots');
+    assert.equal(playing([], [new Media()]), true);
+    assert.equal(playing([], [new Media({ loop: true }), new Media({ paused: true }), new Media({ ended: true })]), false);
+  } finally {
+    delete page.document;
+    delete page.HTMLMediaElement;
+  }
 });
