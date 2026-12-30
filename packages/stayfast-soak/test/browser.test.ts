@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium, type Browser } from '@playwright/test';
@@ -40,6 +40,9 @@ const PAGES: Record<string, string> = {
   '/worker': page("const w = new Worker('/worker.js'); w.onmessage = () => { w.terminate(); show(); };"),
 };
 
+/** Pages asked for at /meet, which the server holds back until there are two. */
+const meeting: (() => void)[] = [];
+
 let server: Server;
 let browser: Browser;
 let url: string;
@@ -49,7 +52,10 @@ before(async () => {
   server = createServer((req, res) => {
     const path = req.url!;
     res.setHeader('content-type', path.endsWith('.js') ? 'text/javascript' : 'text/html');
-    if (path === '/slow') setTimeout(() => res.end('ok'), 60);
+    if (path === '/meet') {
+      meeting.push(() => res.end(page('show();')));
+      if (meeting.length === 2) for (const arrive of meeting) arrive();
+    } else if (path === '/slow') setTimeout(() => res.end('ok'), 60);
     else res.end(path === '/worker.js' ? 'setTimeout(() => postMessage(1), 100);' : (PAGES[path] ?? ''));
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -117,4 +123,45 @@ test('a wait moves the clock and sleeps only while something is running', chrome
   assert.equal(checks, 4, "an animation that never ends isn't waited for");
   p.waitForTimeout = sleeps;
   await p.close();
+});
+
+test('journeys are soaked at the same time', { ...chrome, skip: chrome.skip || (availableParallelism() < 2 && 'Needs two processors') }, async () => {
+  const m = await measure(['One', 'Two'].map((name) => ({ ...drawer('/meet'), name })), { passes: 4, warmup: 1 });
+  assert.deepEqual(m.notes, [], 'one at a time, the first page would never load');
+  assert.equal(m.artifacts!.length, 2);
+});
+
+test('Chrome closing fails the whole run, not just the journeys it had open', { ...chrome, skip: chrome.skip || (availableParallelism() < 2 && 'Needs two processors') }, async (t) => {
+  const launch = chromium.launch.bind(chromium);
+  t.mock.method(chromium, 'launch', async (options: Parameters<typeof launch>[0]) => {
+    const it = await launch(options);
+    setTimeout(() => void it.close(), 1500);
+    return it;
+  });
+  await assert.rejects(measure(['One', 'Two'].map((name) => ({ ...drawer('/timer'), name })), { passes: 200 }), /Chrome closed before the soak test finished/);
+});
+
+test('results come back in config order, and names that look alike keep their own reports', chrome, async () => {
+  PAGES['/leak'] = page('show();', 40);
+  PAGES['/small-leak'] = page('show();', 1);
+  const steps = drawer('').steps;
+  const journeys: Journey[] = [
+    { name: 'Open & close', page: '/leak', loop: true, steps },
+    { name: 'Gone', page: '/leak', loop: true, steps: [{ action: 'press', key: 'nope' }] },
+    { name: 'Open / close', page: '/small-leak', loop: true, steps: [steps[0]!, steps[2]!] },
+    { name: 'Gone too', page: '/leak', loop: true, steps: [{ action: 'press', key: 'nope' }] },
+  ];
+  const ctx = context(journeys);
+  const plugin = soak({ passes: 14, warmup: 2 });
+  const m = await plugin.measure!(ctx);
+  assert.deepEqual(m.values.map((v) => `${v.subject.key} ${v.metric} ${v.samples[0]}`), [
+    'Open & close nodesPerPass 51',
+    'Open & close listenersPerPass 1',
+    'Open / close nodesPerPass 12',
+    'Open / close listenersPerPass 1',
+  ]);
+  assert.deepEqual(m.findings.map((f) => f.subject.key), ['Open & close', 'Open / close']);
+  assert.deepEqual(m.notes!.map((n) => n.split(':')[0]), [`Couldn't soak "Gone"`, `Couldn't soak "Gone too"`]);
+  assert.equal(new Set(m.artifacts!.map((a) => a.path)).size, 2);
+  for (const f of m.findings) assert.ok((await plugin.explain!(f, ctx))!.detail!.startsWith(`Memory leak detected in "${f.subject.key}".`));
 });

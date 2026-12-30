@@ -1,5 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, normalize } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { chromePath, formatValue } from 'stayfast';
 import type { Brief, Finding, Journey, Measurement, MeasurementPlugin, MetricDef, Subject } from 'stayfast';
 import type { Page } from '@playwright/test';
@@ -20,6 +23,9 @@ export const NODES: MetricDef = { id: 'nodesPerPass', name: 'DOM nodes leaked', 
 export const LISTENERS: MetricDef = { id: 'listenersPerPass', name: 'event listeners leaked', unit: 'count/pass', better: 'lower', noise: { floor: 0.5, maxIncreasePercent: 20 } };
 
 const RESULTS = 'soak';
+
+/** The most journeys to soak at once. Each has its own copy of the app open, so more could run a big machine low on memory. */
+const MOST_AT_ONCE = 4;
 
 export function soak(options: SoakPluginOptions = {}): MeasurementPlugin {
   return {
@@ -48,43 +54,72 @@ export function soak(options: SoakPluginOptions = {}): MeasurementPlugin {
       const browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), args: soakTest.soakLaunchOptions.args });
       const dir = join(ctx.cacheDir, RESULTS);
       mkdirSync(dir, { recursive: true });
-      const measurement: Measurement = { values: [], findings: [], notes: [], artifacts: [] };
-      try {
-        for (const journey of journeys) {
-          ctx.status(`Soaking "${journey.name}" for ${options.passes ?? 200} passes`);
-          const context = await browser.newContext();
-          const page = await context.newPage();
-          try {
-            if (options.clock !== false) await soakTest.installSoakClock(page);
-            const wait = options.clock === false ? undefined : waitOnClock(page);
-            await page.goto(new URL(journey.page, ctx.url).href);
-            const result = await soakTest.measureSoak(page, () => runSteps(page, journey, wait), {
-              label: journey.name,
-              ...(options.passes ? { passes: options.passes } : {}),
-              ...(options.warmup !== undefined ? { warmup: options.warmup } : {}),
-              ...(options.clock === false ? { clock: false } : options.clock ? { clock: options.clock } : {}),
-              progressEveryMs: 0,
-            });
-            const file = join(dir, `${slug(journey.name)}.json`);
-            writeFileSync(file, JSON.stringify({ result, report: soakTest.formatSoakReport(result) }));
-            measurement.artifacts!.push({ label: `Soak result for "${journey.name}"`, path: file });
-            measurement.values.push(...valuesOf(result, subjectOf(journey)));
-            const finding = findingOf(result, journey, ctx.root);
-            if (finding) measurement.findings.push(finding);
-          } catch (err) {
-            measurement.notes!.push(`Couldn't soak "${journey.name}": ${(err instanceof Error ? err.message : String(err)).split('\n')[0]}`);
-          } finally {
-            await context.close();
+      const names = fileNames(journeys);
+      const atOnce = Math.min(journeys.length, MOST_AT_ONCE, availableParallelism());
+      const passes = options.passes || 200;
+      const turn = turns();
+
+      const soakOne = async (journey: Journey, i: number): Promise<Required<Measurement>> => {
+        const measurement: Required<Measurement> = { values: [], findings: [], notes: [], artifacts: [] };
+        ctx.status(`Soaking "${journey.name}" for ${passes} passes`);
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        const wait = options.clock === false ? undefined : waitOnClock(page);
+        let pass = 0;
+        let endTurn = () => {};
+        // After the last pass, a leak's heap snapshots are read into Node's memory. Two at once might not fit, so
+        // journeys take turns, and each starts by clearing out what the one before it read.
+        const onePass = async () => {
+          if (++pass === passes && atOnce > 1) {
+            endTurn = await turn();
+            collectGarbage();
           }
+          await runSteps(page, journey, wait);
+        };
+        try {
+          if (options.clock !== false) await soakTest.installSoakClock(page);
+          await page.goto(new URL(journey.page, ctx.url).href);
+          const result = await soakTest.measureSoak(page, onePass, {
+            label: journey.name,
+            passes,
+            ...(options.warmup !== undefined ? { warmup: options.warmup } : {}),
+            ...(options.clock === false ? { clock: false } : options.clock ? { clock: options.clock } : {}),
+            progressEveryMs: 0,
+          });
+          const file = join(dir, `${names[i]}.json`);
+          writeFileSync(file, JSON.stringify({ result, report: soakTest.formatSoakReport(result) }));
+          measurement.artifacts.push({ label: `Soak result for "${journey.name}"`, path: file });
+          measurement.values.push(...valuesOf(result, subjectOf(journey)));
+          const finding = findingOf(result, journey, ctx.root);
+          if (finding) measurement.findings.push(finding);
+        } catch (err) {
+          measurement.notes.push(`Couldn't soak "${journey.name}": ${(err instanceof Error ? err.message : String(err)).split('\n')[0]}`);
+        } finally {
+          endTurn();
+          await context.close();
         }
+        return measurement;
+      };
+
+      try {
+        const all = await inOrder(journeys, atOnce, soakOne);
+        // If Chrome dies, opening the next journey's page fails. When every journey was already open, nothing else would say so.
+        if (atOnce > 1 && !browser.isConnected()) throw new Error('Chrome closed before the soak test finished.');
+        return {
+          values: all.flatMap((m) => m.values),
+          findings: all.flatMap((m) => m.findings),
+          notes: all.flatMap((m) => m.notes),
+          artifacts: all.flatMap((m) => m.artifacts),
+        };
       } finally {
         await browser.close();
       }
-      return measurement;
     },
 
     async explain(finding, ctx) {
-      const file = join(ctx.cacheDir, RESULTS, `${slug(finding.subject.key)}.json`);
+      const journeys = pick(ctx.journeys, options.journeys);
+      const name = fileNames(journeys)[journeys.findIndex((j) => j.name === finding.subject.key)] ?? slug(finding.subject.key);
+      const file = join(ctx.cacheDir, RESULTS, `${name}.json`);
       if (!existsSync(file)) return undefined;
       const { result, report } = JSON.parse(readFileSync(file, 'utf8')) as { result: SoakResult; report: string };
       return briefOf(result, finding, ctx.root, report);
@@ -97,6 +132,50 @@ export function pick(journeys: Journey[], names?: string[]): Journey[] {
 }
 
 export const slug = (name: string) => name.replace(/[^\w-]+/g, '_') || '_';
+
+/** A file name for each journey. Names that differ only in punctuation or case would share a file, so the later ones get a number. */
+export function fileNames(journeys: Journey[]): string[] {
+  const taken = new Set<string>();
+  return journeys.map(({ name }) => {
+    const base = slug(name);
+    let file = base;
+    for (let n = 2; taken.has(file.toLowerCase()); n++) file = `${base}-${n}`;
+    taken.add(file.toLowerCase());
+    return file;
+  });
+}
+
+/** Runs work on every item, a few at a time, and returns the results in the items' order. */
+export async function inOrder<T, R>(items: T[], atOnce: number, work: (item: T, i: number) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await work(items[i]!, i);
+    }
+  };
+  await Promise.all(Array.from({ length: atOnce }, worker));
+  return results;
+}
+
+/** playwright-soak-test skips a snapshot that won't fit in the memory left, and counts memory that's only waiting to be collected as used. */
+function collectGarbage(): void {
+  setFlagsFromString('--expose-gc');
+  (runInNewContext('gc') as () => void)();
+}
+
+/** Each call waits until everyone who called before it has finished, and returns the function that says it has. */
+export function turns(): () => Promise<() => void> {
+  let last: Promise<void> = Promise.resolve();
+  return async () => {
+    const before = last;
+    let finish!: () => void;
+    last = new Promise((done) => (finish = done));
+    await before;
+    return finish;
+  };
+}
 
 export function subjectOf(journey: Journey): Subject {
   return { kind: 'flow', key: journey.name, label: journey.name };
