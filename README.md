@@ -92,7 +92,7 @@ Chrome  1 page loaded with no new errors
 Smaller, and nothing broke.
 ```
 
-It builds your last commit in a temporary git worktree, so your own files aren't touched, and it runs your `test` script and the type check. With `puppeteer-core` installed as a dev dependency, it also loads each page of both builds in your installed Chrome and reports new errors and failed requests, such as a lazy chunk that 404s. The exit code is 1 when a page got bigger or a check failed, so it works in scripts and CI. Running `bloatless` on a clean checkout saves the "before" build, which makes `verify` faster later.
+It builds your last commit in a temporary git worktree, so your own files aren't touched, and it runs your `test` script and the type check. With `puppeteer-core` installed as a dev dependency, it also loads each page in your installed Chrome and reports new errors and failed requests, such as a lazy chunk that 404s. A page with errors is loaded from your last commit too, to see which ones are new. Pages load a few at a time, each as a first visit with no cookies or saved data. The exit code is 1 when a page got bigger or a check failed, so it works in scripts and CI. Running `bloatless` on a clean checkout saves the "before" build, which makes `verify` faster later.
 
 ### Time an interaction
 
