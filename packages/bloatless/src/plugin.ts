@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { detectProject, type Brief, type Budget, type Finding as StayfastFinding, type MeasureContext, type MeasurementPlugin, type Project } from 'stayfast';
 import { findSondaReport, firstLoadMap } from './adapters/sonda.ts';
+import { SizeStore } from './adapters/sizes.ts';
 import { analyze } from './analyze.ts';
 import { explain } from './explain.ts';
 import type { Finding, ModuleMap } from './types.ts';
@@ -92,7 +93,10 @@ async function readMap(ctx: MeasureContext, options: BloatlessOptions): Promise<
   if (!project.deps.sonda && !options.sonda) throw new Error(setupHelp(project));
   const report = findSondaReport(project.root, sonda, ctx.build?.startedAt ?? 0);
   if (!report) throw new Error(`The build didn't write a Sonda report to ${sonda}. ${setupHelp(project, true)}`);
-  return firstLoadMap(project.root, report);
+  const sizes = new SizeStore(ctx.sharedDir, ctx.fresh);
+  const map = await firstLoadMap(project.root, report, sizes);
+  sizes.save();
+  return map;
 }
 
 function toStayfastFinding(f: Finding): StayfastFinding {
