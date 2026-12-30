@@ -101,12 +101,33 @@ export async function runCi(dir: string, options: CiOptions): Promise<CiResult> 
   return { markdown, exitCode: failing > 0 && !reason ? 1 : 0, ...(reason ? { reason } : {}), ...(commentUrl ? { commentUrl } : {}) };
 }
 
+/**
+ * How long to wait before giving up. The silences start again whenever something arrives, so a slow
+ * connection that's still working never reaches them, however big the reply. Tests shorten them.
+ */
+export const LIMITS = {
+  /** GitHub ends an API request that takes it more than 10 seconds. */
+  apiSilenceSeconds: 30,
+  /** A server can be quiet for a while before it sends a big commit. */
+  gitSilenceSeconds: 300,
+  /** Git only notices silence over HTTP. This ends a fetch that hangs over SSH. */
+  gitTotalSeconds: 3600,
+};
+
 /** actions/checkout fetches one commit by default, so fetch the base if it's missing. */
 export function ensureCommit(root: string, sha: string, status: (m: string) => void) {
   if (resolveRef(root, sha)) return;
   status(`Fetching ${sha.slice(0, 7)}`);
-  const res = spawnSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', sha], { cwd: root, encoding: 'utf8', env: childEnv() });
-  if (res.status !== 0 || !resolveRef(root, sha)) throw new Error(`Couldn't fetch the base commit ${sha.slice(0, 7)}: ${(res.stderr ?? '').trim()}`);
+  const silence = ['-c', 'http.lowSpeedLimit=1', '-c', `http.lowSpeedTime=${LIMITS.gitSilenceSeconds}`];
+  const res = spawnSync('git', [...silence, 'fetch', '--no-tags', '--depth=1', 'origin', sha], { cwd: root, encoding: 'utf8', env: childEnv(), timeout: LIMITS.gitTotalSeconds * 1000 });
+  if (res.status === 0 && resolveRef(root, sha)) return;
+  const stderr = (res.stderr ?? '').trim();
+  const tooLong = (res.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+  const why =
+    tooLong || /too slow|timed out|timeout/i.test(stderr)
+      ? `git fetch ${tooLong ? `was still running after ${LIMITS.gitTotalSeconds / 60} minutes` : 'timed out'}. Check the connection to the origin remote, then run it again. If it keeps happening, fetch the commit first, such as with fetch-depth: 0 in actions/checkout.\n${stderr}`.trim()
+      : stderr;
+  throw new Error(`Couldn't fetch the base commit ${sha.slice(0, 7)}: ${why}`);
 }
 
 function footer(brand: Brand): string {
@@ -176,12 +197,26 @@ export function github(brand: Brand, env: NodeJS.ProcessEnv, permission: string)
     'x-github-api-version': '2022-11-28',
   };
   const request = async (method: string, path: string, payload?: object, signal?: AbortSignal): Promise<{ data: any; link: string }> => {
-    const res = await fetch(`${api}${path}`, { method, headers, body: payload ? JSON.stringify(payload) : undefined, signal });
-    if (!res.ok) {
-      const hint = res.status === 403 ? ` The workflow needs "${permission}" permission.` : '';
-      throw new Error(`GitHub API ${method} ${path} returned ${res.status}.${hint}`);
+    const silence = new AbortController();
+    const timer = setTimeout(() => silence.abort(), LIMITS.apiSilenceSeconds * 1000);
+    try {
+      const res = await fetch(`${api}${path}`, { method, headers, body: payload ? JSON.stringify(payload) : undefined, signal: AbortSignal.any([silence.signal, ...(signal ? [signal] : [])]) });
+      if (!res.ok) {
+        const hint = res.status === 403 ? ` The workflow needs "${permission}" permission.` : '';
+        throw new Error(`GitHub API ${method} ${path} returned ${res.status}.${hint}`);
+      }
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of res.body ?? []) {
+        timer.refresh();
+        chunks.push(chunk);
+      }
+      return { data: JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))), link: res.headers.get('link') ?? '' };
+    } catch (err) {
+      if (!silence.signal.aborted) throw err;
+      throw new Error(`GitHub API ${method} ${path} timed out: nothing arrived for ${LIMITS.apiSilenceSeconds} seconds. Check the connection and githubstatus.com, then run it again.`);
+    } finally {
+      clearTimeout(timer);
     }
-    return { data: await res.json(), link: res.headers.get('link') ?? '' };
   };
   const call = async (method: string, path: string, payload?: object): Promise<any> => (await request(method, path, payload)).data;
 

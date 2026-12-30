@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { STAYFAST } from '../src/brand.ts';
-import { github } from '../src/ci.ts';
+import { ensureCommit, github, LIMITS } from '../src/ci.ts';
 import { postIssues } from '../src/issues.ts';
 import { git, makeApp, setApp, stayfast } from './app.ts';
 
@@ -55,6 +56,17 @@ async function readAll(env: NodeJS.ProcessEnv, stopAt?: number): Promise<number[
     if (stopAt !== undefined && ids.includes(stopAt)) break;
   }
   return ids;
+}
+
+/** Run with shorter time limits. */
+async function withLimits(limits: Partial<typeof LIMITS>, run: () => Promise<void>) {
+  const before = { ...LIMITS };
+  Object.assign(LIMITS, limits);
+  try {
+    await run();
+  } finally {
+    Object.assign(LIMITS, before);
+  }
 }
 
 const upTo = (n: number) => Array.from({ length: n }, (_, i) => i);
@@ -151,4 +163,74 @@ test('ci updates its comment wherever it is, and reads no further than page 1 wh
   } finally {
     rmSync(event, { force: true });
   }
+});
+
+test('a request that GitHub never answers, or stops answering, times out and says what to do', async () => {
+  await withLimits({ apiSilenceSeconds: 0.2 }, async () => {
+    for (const start of [undefined, '[{"id":1']) {
+      await withApi((_, res) => start && res.write(start), async (api) => {
+        const call = github(STAYFAST, api.env, 'issues: write');
+        await assert.rejects(call('GET', '/list'), /^Error: GitHub API GET \/list timed out: nothing arrived for 0\.2 seconds\. Check the connection and githubstatus\.com, then run it again\.$/);
+        await assert.rejects(call('POST', '/issues', {}), /GitHub API POST \/issues timed out/);
+      });
+    }
+  });
+});
+
+test('a slow reply that keeps arriving never times out', async () => {
+  await withLimits({ apiSilenceSeconds: 0.5 }, async () => {
+    const text = JSON.stringify([{ id: 'é'.repeat(5) }]);
+    const bytes = Buffer.from(text);
+    await withApi(
+      async (_, res) => {
+        // One byte at a time, so letters are split too, over about twice the limit.
+        for (const byte of bytes) {
+          res.write(Buffer.of(byte));
+          await new Promise((r) => setTimeout(r, 1000 / bytes.length));
+        }
+        res.end();
+      },
+      async (api) => assert.deepEqual(await github(STAYFAST, api.env, 'issues: write')('GET', '/list'), JSON.parse(text)),
+    );
+  });
+});
+
+/** A shallow clone whose origin is `url`, and the commit it's missing. */
+function shallowApp(url: string) {
+  const dir = makeApp();
+  const base = git(dir, 'rev-parse', 'HEAD').stdout.trim();
+  setApp(dir, 'page / 3100\n');
+  git(dir, 'commit', '-qam', 'change');
+  const clone = join(dir, '..', 'clone');
+  git(dir, 'clone', '-q', '--depth=1', `file://${dir}`, clone);
+  git(clone, 'remote', 'set-url', 'origin', url);
+  return { dir, clone, base };
+}
+
+test('fetching the base commit times out when the server goes silent, and says what to do', async () => {
+  // ensureCommit blocks this process, so the silent server runs in its own.
+  const server = spawn(process.execPath, ['-e', 'require("net").createServer(() => {}).listen(0, "127.0.0.1", function () { console.log(this.address().port) })'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const port = await new Promise<number>((r) => server.stdout.once('data', (d) => r(Number(d))));
+  try {
+    const { clone, base } = shallowApp(`http://127.0.0.1:${port}/app.git`);
+    git(clone, 'config', 'http.proxy', '');
+    await withLimits({ gitSilenceSeconds: 1 }, async () => {
+      assert.throws(() => ensureCommit(clone, base, () => {}), new RegExp(`Couldn't fetch the base commit ${base.slice(0, 7)}: git fetch timed out\\. Check the connection to the origin remote, .*fetch-depth: 0 in actions/checkout\\.\n.*too slow`));
+    });
+    await withLimits({ gitTotalSeconds: 0.3 }, async () => {
+      assert.throws(() => ensureCommit(clone, base, () => {}), /git fetch was still running after 0\.005 minutes\. Check the connection/);
+    });
+  } finally {
+    server.kill();
+  }
+});
+
+test('the base commit is fetched when it\'s missing, and git\'s own reason is given when it can\'t be', () => {
+  const { dir, clone, base } = shallowApp('/nowhere');
+  assert.throws(() => ensureCommit(clone, base, () => {}), /Couldn't fetch the base commit [0-9a-f]{7}: fatal: '\/nowhere' does not appear to be a git repository/);
+  git(clone, 'remote', 'set-url', 'origin', `file://${dir}`);
+  const said: string[] = [];
+  ensureCommit(clone, base, (m) => said.push(m));
+  ensureCommit(clone, base, (m) => said.push(m));
+  assert.deepEqual(said, [`Fetching ${base.slice(0, 7)}`]);
 });
