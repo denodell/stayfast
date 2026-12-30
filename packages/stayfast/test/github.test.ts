@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -58,10 +58,10 @@ async function readAll(env: NodeJS.ProcessEnv, stopAt?: number): Promise<number[
   return ids;
 }
 
-/** Run with shorter time limits. */
+/** Run with shorter time limits, and no wait between tries unless one is given. */
 async function withLimits(limits: Partial<typeof LIMITS>, run: () => Promise<void>) {
   const before = { ...LIMITS };
-  Object.assign(LIMITS, limits);
+  Object.assign(LIMITS, { retrySeconds: 0, ...limits });
   try {
     await run();
   } finally {
@@ -114,7 +114,7 @@ test('finding what it wants on one page doesn\'t wait for the pages after it, or
     assert.equal(api.waiting, 0, 'pages 4 to 6 are canceled');
   });
   await withApi((_, res, page) => (page === 3 ? res.writeHead(500).end() : sendPage(res, page, 900, (id) => ({ id }))), async (api) => {
-    await assert.rejects(readAll(api.env), /GitHub API GET \/list\?per_page=100&page=3 returned 500\./);
+    await withLimits({}, () => assert.rejects(readAll(api.env), /GitHub API GET \/list\?per_page=100&page=3 returned 500\./));
   });
 });
 
@@ -233,4 +233,83 @@ test('the base commit is fetched when it\'s missing, and git\'s own reason is gi
   ensureCommit(clone, base, (m) => said.push(m));
   ensureCommit(clone, base, (m) => said.push(m));
   assert.deepEqual(said, [`Fetching ${base.slice(0, 7)}`]);
+});
+
+const failures: Record<string, (res: ServerResponse) => unknown> = {
+  'a dropped connection': (res) => res.destroy(),
+  'a connection dropped halfway': (res) => {
+    res.writeHead(200, { 'content-length': 1000 }).write('[{"id":');
+    setTimeout(() => res.destroy(), 20);
+  },
+  'a 502': (res) => res.writeHead(502).end('<html>'),
+  silence: () => {},
+};
+
+test('a read that fails in a way that may pass gets two more tries', async () => {
+  await withLimits({ apiSilenceSeconds: 0.2 }, async () => {
+    for (const [what, fail] of Object.entries(failures)) {
+      let failing = 2;
+      await withApi((_, res) => (failing-- > 0 ? fail(res) : res.end('[1]')), async (api) => {
+        assert.deepEqual(await github(STAYFAST, api.env, 'issues: write')('GET', '/list'), [1], what);
+        assert.equal(api.calls.length, 3, what);
+      });
+      await withApi((_, res) => fail(res), async (api) => {
+        await assert.rejects(github(STAYFAST, api.env, 'issues: write')('GET', '/list'), what);
+        assert.equal(api.calls.length, 3, what);
+      });
+    }
+  });
+});
+
+test('a write is never sent twice, however it fails', async () => {
+  await withLimits({ apiSilenceSeconds: 0.2 }, async () => {
+    for (const [what, fail] of Object.entries(failures)) {
+      for (const method of ['POST', 'PATCH']) {
+        await withApi((_, res) => fail(res), async (api) => {
+          await assert.rejects(github(STAYFAST, api.env, 'issues: write')(method, '/issues', { title: 'x' }), what);
+          assert.deepEqual(api.calls, [method], what);
+        });
+      }
+    }
+  });
+});
+
+test('a read that would fail the same way again isn\'t repeated', async () => {
+  await withLimits({}, async () => {
+    for (const answer of [403, 404, 422, 'not json']) {
+      await withApi((_, res) => (typeof answer === 'number' ? res.writeHead(answer).end('{}') : res.end(answer)), async (api) => {
+        await assert.rejects(github(STAYFAST, api.env, 'issues: write')('GET', '/list'), typeof answer === 'number' ? new RegExp(`returned ${answer}`) : SyntaxError);
+        assert.equal(api.calls.length, 1);
+      });
+    }
+    await assert.rejects(github(STAYFAST, { GITHUB_API_URL: 'nope' }, 'issues: write')('GET', '/list'), /Failed to parse URL/);
+  });
+});
+
+test('fetching the base commit gets one more try after a dropped connection, and none when it can\'t work', async () => {
+  const { dir, clone, base } = shallowApp('host:/app');
+  git(clone, 'remote', 'set-url', 'origin', `host:${dir}`);
+  git(dir, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  // Stands in for ssh: logs the try, says what `error` says while there are failures left, then connects.
+  const ssh = join(dir, '..', 'ssh.sh');
+  const log = join(dir, '..', 'tries');
+  const tries = (failing: number, error: string) => {
+    writeFileSync(log, '');
+    writeFileSync(ssh, `echo try >> '${log}'\nif [ $(wc -l < '${log}') -le ${failing} ]; then echo '${error}' >&2; exit 255; fi\nshift\neval "$@"\n`);
+    return () => readFileSync(log, 'utf8').split('\n').length - 1;
+  };
+  git(clone, 'config', 'core.sshCommand', `sh '${ssh}'`);
+  git(clone, 'config', 'ssh.variant', 'simple');
+  await withLimits({}, async () => {
+    let count = tries(9, 'Connection reset by peer');
+    assert.throws(() => ensureCommit(clone, base, () => {}), /Couldn't fetch the base commit [0-9a-f]{7}: Connection reset by peer/);
+    assert.equal(count(), 2);
+    count = tries(9, 'Permission denied (publickey).');
+    assert.throws(() => ensureCommit(clone, base, () => {}), /Permission denied/);
+    assert.equal(count(), 1);
+    count = tries(1, 'Connection reset by peer');
+    ensureCommit(clone, base, () => {});
+    assert.equal(count(), 2);
+    assert.equal(git(clone, 'cat-file', '-t', base).stdout.trim(), 'commit');
+  });
 });
