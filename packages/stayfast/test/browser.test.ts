@@ -12,6 +12,8 @@ interface Behaviour {
   loadMs?: number;
   /** Never goes idle, so the load times out. */
   busy?: boolean;
+  /** The renderer dies, and the load never settles. */
+  crash?: boolean;
 }
 
 interface Load {
@@ -64,6 +66,10 @@ function pretendChrome(behave: (load: Load, nth: number) => Behaviour, options: 
             emit('load');
             for (const e of does.errors ?? []) emit('pageerror', new Error(e));
             await new Promise((r) => setTimeout(r, 5));
+            if (does.crash) {
+              emit('error', new Error('Page crashed!'));
+              await new Promise(() => {});
+            }
             if (does.busy) throw new Error('Navigation timeout of 30000 ms exceeded');
           },
           click: async () => events.push(`click with ${open} open`),
@@ -157,6 +163,16 @@ test('pages that never go idle on either build are loaded once on each', async (
   const chrome = pretendChrome(() => ({ busy: true }));
   assert.equal((await chrome.run(paths(10))).status, 'passed');
   assert.equal(chrome.loads.length, 20);
+});
+
+test('a page that crashes is reported without waiting for the timeout', async () => {
+  const chrome = pretendChrome(({ build, page, open }) => ({ crash: (page === '/p4' && build === 'after') || page === '/p5' || (page === '/p6' && open > 1) }));
+  const result = await chrome.run(paths(10));
+  assert.deepEqual(
+    result.pages.filter((p) => p.newErrors.length),
+    [{ page: '/p4', newErrors: ["Page didn't load: Navigation timeout of 30000 ms exceeded"] }],
+    'not one that crashes on both builds, or only when crowded',
+  );
 });
 
 test('a machine that loads pages slowly gets one at a time', async (t) => {

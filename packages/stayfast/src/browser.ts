@@ -306,13 +306,23 @@ async function loadAndCollect(browser: any, url: string, onLoad?: (ms: number) =
     // A 404 is also reported as an aborted request; one line is enough.
     if (!failedUrls.has(r.url())) errors.push(`Request failed: ${r.url()} (${r.failure()?.errorText ?? 'failed'})`);
   });
+  // A crashed page never goes idle, so without this it would take the whole 30 seconds to report the same thing.
+  let crashed = false;
+  const crash = new Promise<never>((_, fail) => {
+    page.once('error', () => {
+      crashed = true;
+      fail(new Error('Navigation timeout of 30000 ms exceeded'));
+    });
+  });
+  crash.catch(() => {});
   let heldUp = false;
   try {
-    await page.goto(url, { waitUntil: 'networkidle0', timeout: 30_000 });
+    await Promise.race([page.goto(url, { waitUntil: 'networkidle0', timeout: 30_000 }), crash]);
   } catch (err) {
     errors.push(`${NOT_LOADED}${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
-    heldUp = (loadMs ?? Infinity) > HELD_UP_MS;
-    if (loadMs === undefined) onLoad?.(30_000);
+    // Too many open pages can also run a page out of memory.
+    heldUp = crashed || (loadMs ?? Infinity) > HELD_UP_MS;
+    if (loadMs === undefined && !crashed) onLoad?.(30_000);
   }
   await page.close();
   await context.close();
