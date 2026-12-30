@@ -1,10 +1,12 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { detectProject, type Brief, type Budget, type Finding as StayfastFinding, type MeasureContext, type MeasurementPlugin, type Project } from 'stayfast';
 import { findSondaReport, sondaAdapter } from './adapters/sonda.ts';
 import { analyze } from './analyze.ts';
 import { explain } from './explain.ts';
-import type { Finding, ModuleMap } from './types.ts';
+import type { Finding, ModuleMap, Report } from './types.ts';
+import { VERSION } from './version.ts';
 
 export interface BloatlessOptions {
   /** Compressed first-load bytes allowed per page. "*" covers pages without their own budget. */
@@ -14,6 +16,7 @@ export interface BloatlessOptions {
 }
 
 const MAP_FILE = 'module-map.json';
+const REPORT_FILE = 'report.json';
 
 export const FIRST_LOAD = 'firstLoad';
 
@@ -47,8 +50,11 @@ export function bloatless(options: BloatlessOptions = {}): MeasurementPlugin {
     },
     async measure(ctx) {
       const map = readMap(ctx, options);
-      writeFileSync(join(ctx.cacheDir, MAP_FILE), JSON.stringify(map));
+      const text = JSON.stringify(map);
+      writeFileSync(join(ctx.cacheDir, MAP_FILE), text);
       const report = analyze(map);
+      const saved: SavedReport = { map: digest(text), report };
+      writeFileSync(join(ctx.cacheDir, REPORT_FILE), JSON.stringify(saved));
       return {
         values: report.pages.map((p) => ({
           metric: FIRST_LOAD,
@@ -61,9 +67,10 @@ export function bloatless(options: BloatlessOptions = {}): MeasurementPlugin {
       };
     },
     async explain(finding, ctx) {
-      const map = loadMap(ctx.cacheDir);
-      if (!map) return undefined;
-      const x = explain(map, analyze(map), finding.id);
+      const text = readSaved(ctx.cacheDir, MAP_FILE);
+      if (text === undefined) return undefined;
+      const map: ModuleMap = JSON.parse(text);
+      const x = explain(map, loadReport(ctx.cacheDir, text) ?? analyze(map), finding.id);
       if (!x) return undefined;
       const brief: Brief = {
         title: x.finding.title,
@@ -82,8 +89,31 @@ export function bloatless(options: BloatlessOptions = {}): MeasurementPlugin {
 
 /** The module map saved by the last measurement, for explain and why. */
 export function loadMap(dir: string): ModuleMap | undefined {
-  const file = join(dir, MAP_FILE);
-  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+  const text = readSaved(dir, MAP_FILE);
+  return text === undefined ? undefined : JSON.parse(text);
+}
+
+/** What analyze found in a module map, saved with a digest of that map's text. */
+interface SavedReport {
+  map: string;
+  report: Report;
+}
+
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+
+function readSaved(dir: string, name: string): string | undefined {
+  const file = join(dir, name);
+  return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+}
+
+/** The report saved with this map, or undefined if it's missing, damaged, or from another map or version. */
+function loadReport(dir: string, map: string): Report | undefined {
+  try {
+    const saved: SavedReport = JSON.parse(readFileSync(join(dir, REPORT_FILE), 'utf8'));
+    return saved.map === digest(map) && saved.report.bloatless === VERSION ? saved.report : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function readMap(ctx: MeasureContext, options: BloatlessOptions): ModuleMap {
