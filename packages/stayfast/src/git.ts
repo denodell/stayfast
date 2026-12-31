@@ -46,3 +46,9 @@ export function removeWorktree(top: string, path: string): void {
   git(top, ['worktree', 'remove', '--force', path]);
   git(top, ['worktree', 'prune']);
 }
+
+/** The files git tracks in a folder, relative to it. None without a repository. */
+export function trackedFiles(dir: string): string[] {
+  const res = spawnSync('git', ['ls-files', '-z'], { cwd: dir, encoding: 'utf8', env: childEnv(), maxBuffer: 1 << 30 });
+  return res.status === 0 ? res.stdout.split('\0').filter(Boolean) : [];
+}
