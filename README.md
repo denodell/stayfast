@@ -212,6 +212,8 @@ bloatless mcp [folder]         Start the MCP server, the same as bloatless-mcp
 
 A second run with no changes comes from a cache in `node_modules/.cache/bloatless`, so it's close to instant. If Sonda writes its reports somewhere other than `.sonda`, `"sonda": "reports/sonda"` in the `bloatless` settings tells Bloatless where they are.
 
+After a change, only the built files that are different are compressed again. `--no-cache` compresses all of them.
+
 ## Requirements
 
 Node.js 20.19 or later, Sonda 0.15 or later with its JSON report enabled, and your project's dependencies installed.

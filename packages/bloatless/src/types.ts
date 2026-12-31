@@ -33,6 +33,11 @@ export interface ChunkNode {
   compressedBytes: number;
   /** Files inlined into this chunk as data: URLs, such as images and fonts. */
   inlineData?: { mime: string; rawBytes: number; compressedBytes: number }[];
+  /**
+   * True in a check's saved map when no page loads this file up front, so it wasn't measured. The sizes are the
+   * ones in Sonda's report, where compressedBytes can be the gzip or uncompressed size, and inlineData is left out.
+   */
+  unmeasured?: true;
 }
 
 export interface EntryNode {
