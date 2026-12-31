@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { STAYFAST } from '../src/brand.ts';
 import type { MeasurementPlugin } from '../src/contract.ts';
 import { detectProject } from '../src/project.ts';
-import { fingerprint, measureCommit, measureCurrent, type MeasureOptions } from '../src/versions.ts';
+import { cacheDir, fingerprint, measureCommit, measureCurrent, type MeasureOptions } from '../src/versions.ts';
 import { git } from './app.ts';
 
 function folder(files: Record<string, string>): string {
@@ -250,4 +250,72 @@ if (existsSync(${JSON.stringify(during)})) writeFileSync('de.txt', readFileSync(
   write(dir, { 'src/app.txt': '3' });
   assert.deepEqual(await check(dir), ['3 a', 'built']);
   assert.deepEqual(await check(dir), ['3 edited', 'built']);
+});
+
+/** An app with two quick plugins and a nightly one, and a list of everything that built or measured it. */
+function shared() {
+  const log = join(folder({}), 'log.txt');
+  const dir = app({ build: `import { appendFileSync } from 'node:fs';\n${BUILD}appendFileSync(${JSON.stringify(log)}, 'build ');` });
+  const plugin = (id: string): MeasurementPlugin => ({
+    ...text,
+    id,
+    ...(id === 'night' ? { schedule: 'nightly' as const } : {}),
+    async measure(ctx) {
+      appendFileSync(log, `${id} `);
+      return text.measure!(ctx);
+    },
+  });
+  const plugins = ['size', 'speed', 'night'].map(plugin);
+  const o: MeasureOptions = { ...options('node build.mjs'), config: { ...options('node build.mjs').config, plugins } };
+  const work = () => {
+    const done = existsSync(log) ? readFileSync(log, 'utf8').trim() : '';
+    writeFileSync(log, '');
+    return done;
+  };
+  return { dir, work, all: o, quick: { ...o, plugins: plugins.slice(0, 2) }, size: { ...o, plugins: plugins.slice(0, 1) } };
+}
+
+test('a command finds what others measured along with its own plugins, and measures no more than those', async () => {
+  const { dir, work, all, quick, size } = shared();
+  const nightly = { ...all, plugins: all.config.plugins };
+  await measureCurrent(dir, size);
+  assert.equal(work(), 'build size', 'with nothing saved, only the plugin asked for');
+  await measureCurrent(dir, quick);
+  assert.equal(work(), 'build size speed', 'a measurement without every plugin asked for is no use');
+
+  write(dir, { 'src/app.txt': 'edited' });
+  await measureCurrent(dir, quick);
+  work();
+  const m = await measureCurrent(dir, size);
+  assert.deepEqual([m.fromCache, Object.keys(m.results), Object.keys(m.dirs), m.results.size!.notes], [true, ['size'], ['size'], ['edited']]);
+
+  write(dir, { 'src/app.txt': 'edited again' });
+  const head = commit(dir);
+  await measureCurrent(dir, nightly);
+  assert.equal(work(), 'build size speed night');
+  for (const o of [size, quick]) {
+    const ids = o.plugins!.map((p) => p.id);
+    assert.deepEqual(Object.keys((await measureCurrent(dir, o)).results), ids);
+    assert.deepEqual(Object.keys((await measureCommit(dir, head, o)).results), ids);
+  }
+  assert.equal(work(), '', 'after a nightly check, neither the code nor its commit is built again');
+});
+
+test('of two saved measurements the newest is used, and a damaged one from another command is passed over', async () => {
+  const { dir, work, quick, size } = shared();
+  const cache = cacheDir(dir, STAYFAST);
+  const saved = () => readdirSync(cache).filter((f) => f.startsWith('measure-'));
+  await measureCurrent(dir, size);
+  const [own] = saved();
+  utimesSync(join(cache, own!), 1, 1);
+  await measureCurrent(dir, { ...quick, noCache: true });
+  const wider = saved().find((f) => f !== own)!;
+  assert.match((await measureCurrent(dir, size)).dirs.size!, new RegExp(/measure-(\w+)/.exec(wider)![1]!));
+  work();
+
+  writeFileSync(join(cache, wider), '{"results":');
+  assert.equal((await measureCurrent(dir, size)).fromCache, true);
+  unlinkSync(join(cache, own!));
+  assert.equal((await measureCurrent(dir, size)).fromCache, false);
+  assert.equal(work(), 'build size');
 });

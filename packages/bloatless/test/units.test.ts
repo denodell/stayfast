@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { detectProject } from 'stayfast';
 import { findInlineData, isFile, normalizeId, packageFor, pageNameFromHtml } from '../src/adapters/shared.ts';
 import { analyze } from '../src/analyze.ts';
 import { explain, findFinding } from '../src/explain.ts';
 import { list } from '../src/format.ts';
-import { bloatless, setupHelp } from '../src/plugin.ts';
+import { BuildGraph } from '../src/graph.ts';
+import { bloatless, loadMap, setupHelp } from '../src/plugin.ts';
 import { preset } from '../src/preset.ts';
 import { makeMap, pkg } from './helpers.ts';
 
@@ -107,6 +108,88 @@ test('the plugin explains nothing without a saved module map, and only with Sond
   assert.equal(await plugin.explain!(finding, { root: dir, version: { role: 'candidate' }, journeys: [], runs: 1, cacheDir: dir, status: () => {} }), undefined);
   assert.throws(() => plugin.preflight!(dir), /Install it with "npm add -D sonda"/);
   assert.doesNotThrow(() => bloatless({ sonda: 'reports' }).preflight!(dir));
+});
+
+/** Measure an app with two findings: chart.js on first load, and an editor whose lazy load is undone. */
+async function measured() {
+  const root = project({ name: 'app', devDependencies: { sonda: '0.15.0' } });
+  const sizes: Record<string, number> = { 'src/main.js': 1000, 'src/settings.js': 1000, 'src/editor.js': 30_000, 'node_modules/chart.js/index.js': 60_000 };
+  const imports = [
+    ['index.html', 'src/main.js'],
+    ['src/main.js', 'src/settings.js'],
+    ['src/settings.js', 'src/editor.js'],
+    ['src/main.js', 'node_modules/chart.js/index.js'],
+  ];
+  const sonda = {
+    metadata: { version: '0.15.0', integration: 'vite' },
+    resources: [
+      { kind: 'asset', name: 'dist/main.js', type: 'script', uncompressed: 92_000, brotli: 46_000 },
+      ...Object.entries(sizes).map(([name, uncompressed]) => ({ kind: 'chunk', name, type: 'script', uncompressed, parent: 'dist/main.js' })),
+    ],
+    connections: [
+      { kind: 'entrypoint', source: 'dist/main.js', target: 'index.html' },
+      ...imports.map(([source, target]) => ({ kind: 'import', source, target })),
+      { kind: 'dynamic-import', source: 'src/main.js', target: 'src/editor.js' },
+    ],
+  };
+  mkdirSync(join(root, '.sonda'));
+  writeFileSync(join(root, '.sonda/sonda_0.json'), JSON.stringify(sonda));
+  const cacheDir = mkdtempSync(join(tmpdir(), 'bloatless-saved-'));
+  const ctx = { root, version: { role: 'candidate' as const }, journeys: [], runs: 1, cacheDir, status: () => {} };
+  const plugin = bloatless();
+  const { findings } = await plugin.measure!(ctx);
+  return { plugin, ctx, findings: findings!, report: join(cacheDir, 'report.json') };
+}
+
+test('explain reads the report measure saved, and analyzes the map only when it has to', async () => {
+  const { plugin, ctx, findings, report } = await measured();
+  assert.equal(findings.length, 2);
+  const explainAll = () => Promise.all(findings.map((f) => plugin.explain!(f, ctx)));
+  // Both analyze and why walk the app's one page: why once for each finding, and analyze only if it runs.
+  const page = mock.method(BuildGraph.prototype, 'page');
+  try {
+    const briefs = await explainAll();
+    assert.equal(page.mock.callCount(), 2, 'explain analyzed the map again');
+    assert.deepEqual(briefs.map((b) => b!.title), findings.map((f) => f.title));
+    rmSync(report);
+    assert.deepEqual(await explainAll(), briefs);
+    assert.equal(page.mock.callCount(), 2 + 4);
+  } finally {
+    page.mock.restore();
+  }
+});
+
+test('explain gives the same answer when the saved report is damaged or from another map or version', async () => {
+  const { plugin, ctx, findings, report } = await measured();
+  const expected = await plugin.explain!(findings[1]!, ctx);
+  const text = readFileSync(report, 'utf8');
+  const saved = JSON.parse(text);
+  // A report with no findings would make explain find nothing, so it shows if one of these is used.
+  const wrong = { ...saved.report, findings: [] };
+  const cases: Record<string, string> = {
+    empty: '',
+    'half-written': text.slice(0, text.length / 2),
+    'not an object': 'null',
+    'no report': JSON.stringify({ map: saved.map }),
+    'another map': JSON.stringify({ map: 'other', report: wrong }),
+    'another version': JSON.stringify({ map: saved.map, report: { ...wrong, bloatless: '0.0.1' } }),
+  };
+  for (const [name, content] of Object.entries(cases)) {
+    writeFileSync(report, content);
+    assert.deepEqual(await plugin.explain!(findings[1]!, ctx), expected, name);
+  }
+});
+
+test('a saved report finds the same findings by number, id and package name', async () => {
+  const { ctx, findings, report } = await measured();
+  const map = loadMap(ctx.cacheDir)!;
+  const fresh = analyze(map);
+  const saved = JSON.parse(readFileSync(report, 'utf8')).report;
+  for (const ref of [1, 2, '2', 3, 'chart.js', 'nope', ...findings.map((f) => f.id)]) {
+    // JSON drops keys that are undefined, so compare both sides as JSON.
+    assert.equal(JSON.stringify(explain(map, saved, ref)), JSON.stringify(explain(map, fresh, ref)), String(ref));
+  }
+  assert.equal(findFinding(saved, 'chart.js')!.finding.package, 'chart.js');
 });
 
 test('setup help names the steps for each framework', () => {

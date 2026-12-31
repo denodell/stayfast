@@ -44,6 +44,28 @@ export function quickPlugins(config: StayfastConfig, nightly = false): Measureme
   return config.plugins.filter((p) => nightly || p.schedule !== 'nightly');
 }
 
+/** These plugins, then each larger set of plugins that commands measure together and that includes them. */
+function setsWith(config: StayfastConfig, plugins: MeasurementPlugin[]): MeasurementPlugin[][] {
+  const sets = [plugins, quickPlugins(config), config.plugins].filter((set) => plugins.every((p) => set.includes(p)));
+  return sets.filter((set, i) => i === 0 || set.length > sets[i - 1]!.length);
+}
+
+/** The newest measurement saved in these files, with only what these plugins measured. The first file is for exactly these plugins. */
+function findSaved(files: string[], plugins: MeasurementPlugin[]): VersionMeasurement | undefined {
+  const saved = files.filter((f) => existsSync(f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  const only = <T>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => plugins.some((p) => p.id === id)));
+  for (const file of saved) {
+    try {
+      const m: VersionMeasurement = JSON.parse(readFileSync(file, 'utf8'));
+      if (!m.site || existsSync(m.site)) return { ...m, results: only(m.results), dirs: only(m.dirs) };
+    } catch (err) {
+      // Another command's damaged file is no reason for this one to fail.
+      if (file === files[0]) throw err;
+    }
+  }
+  return undefined;
+}
+
 /** Variables that frameworks copy into the pages they build. */
 const PUBLIC_ENV = /^(VITE|NEXT_PUBLIC|REACT_APP|VUE_APP|NUXT|GATSBY|PUBLIC|EXPO_PUBLIC|NG_APP)_/;
 
@@ -203,20 +225,22 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
     const project = detectProject(root, options.brand.command);
     const plugins = options.plugins ?? quickPlugins(options.config);
     const cache = cacheDir(project.root, options.brand);
-    const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
+    const sets = setsWith(options.config, plugins);
+    const outputs = new Set(sets.at(-1)!.flatMap((p) => p.outputs?.(project.root) ?? []));
     // Git has to ignore the folder with the built pages, in case app.dir names one with source in it.
     const { dir } = options.config.app;
     if (dir && ignoresFolder(project.root, dir)) outputs.add(resolve(project.root, dir));
-    const key = fingerprint(project, settingsKey(options, plugins), outputs);
-    const file = join(cache, `measure-${key}.json`);
-    if (!options.noCache && existsSync(file)) {
-      const cached: VersionMeasurement = JSON.parse(readFileSync(file, 'utf8'));
-      if (!cached.site || existsSync(cached.site)) return { ...cached, fromCache: true };
-    }
+    // Reading the source is the slow part, so it's done once for every set.
+    const source = fingerprint(project, '', outputs);
+    const keys = sets.map((set) => createHash('sha256').update(source + settingsKey(options, set)).digest('hex').slice(0, 16));
+    const files = keys.map((k) => join(cache, `measure-${k}.json`));
+    const cached = options.noCache ? undefined : findSaved(files, plugins);
+    if (cached) return { ...cached, fromCache: true };
+    const key = keys[0]!;
     // A copy per fingerprint, so a cached result never points at pages built from other code.
     const result = await measureIn(project, options, plugins, 'candidate', join(cache, 'artifacts', key), join(cache, 'artifacts', key, 'site'));
     mkdirSync(cache, { recursive: true });
-    writeFileSync(file, JSON.stringify(result));
+    writeFileSync(files[0]!, JSON.stringify(result));
     // A clean checkout doubles as the reference for this commit.
     const git = gitInfo(project.root);
     if (git?.clean) saveReference(project.root, options, plugins, git.head, result);
@@ -248,11 +272,8 @@ export async function measureCommit(root: string, sha: string, options: MeasureO
     const project = detectProject(root, options.brand.command);
     const plugins = options.plugins ?? quickPlugins(options.config);
     const paths = referencePaths(project.root, options, plugins, sha);
-    const cached = paths.file;
-    if (!options.noCache && existsSync(cached)) {
-      const m: VersionMeasurement = JSON.parse(readFileSync(cached, 'utf8'));
-      if (!m.site || existsSync(m.site)) return m;
-    }
+    const cached = options.noCache ? undefined : findSaved(setsWith(options.config, plugins).map((set) => referencePaths(project.root, options, set, sha).file), plugins);
+    if (cached) return cached;
     const git = gitInfo(project.root);
     if (!git) throw new Error('Comparing with a commit needs a git repository.');
     const scratch = join(tmpdir(), `${options.brand.command}-${createHash('sha256').update(project.root).digest('hex').slice(0, 12)}`);
@@ -285,7 +306,7 @@ export async function measureCommit(root: string, sha: string, options: MeasureO
         );
       }
       mkdirSync(cache, { recursive: true });
-      writeFileSync(cached, JSON.stringify(result));
+      writeFileSync(paths.file, JSON.stringify(result));
       pruneOld(cache);
       return result;
     } finally {
