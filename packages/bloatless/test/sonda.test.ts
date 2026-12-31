@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
-import { findSondaReport, sondaAdapter } from '../src/adapters/sonda.ts';
+import { findSondaReport, sondaAdapter, sondaReports } from '../src/adapters/sonda.ts';
 import { analyze } from '../src/analyze.ts';
 
 // A Vite-style report: index.html loads main, which imports a shared vendor file and lazily loads the editor.
@@ -194,4 +195,43 @@ test('a package that ships its own source maps is credited with its original fil
     'node_modules/big/dist/extra.js': 9500,
   });
   assert.deepEqual(analyze(map).findings.map((f) => f.key), ['eager-package:node_modules/big']);
+});
+
+test('sondaReports lists the reports in a folder and nothing else', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bloatless-reports-'));
+  const report = JSON.stringify({ metadata: { version: '0.15.0', generatedAt: '2026-01-01', integration: 'vite' }, resources: [], connections: [] }, null, 2);
+  mkdirSync(join(root, 'reports'));
+  for (const [f, text] of [['reports/sonda_0.json', report], ['reports/sonda_1.json', report], ['reports/data.json', '{"metadata":{"version":1}}'], ['reports/empty.json', ''], ['package.json', '{"name":"app"}'], ['stats.json', report]]) writeFileSync(join(root, f!), text!);
+  mkdirSync(join(root, 'reports/folder.json'));
+  symlinkSync('gone', join(root, 'reports/broken.json'));
+  const list = (path: string) => sondaReports(root, path).filter((f) => f.endsWith('.json')).map((f) => relative(root, f)).sort();
+  assert.deepEqual(list('reports'), ['reports/sonda_0.json', 'reports/sonda_1.json']);
+  assert.ok(sondaReports(root, 'reports').includes(join(root, 'reports/sonda_0.html')));
+  assert.deepEqual(list('.'), ['stats.json']);
+  assert.deepEqual(list('stats.json'), ['stats.json']);
+  assert.deepEqual(list('package.json'), []);
+  assert.deepEqual(list('missing'), []);
+});
+
+test('a check after a check comes from the cache when Sonda writes its reports to a folder of source', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bloatless-reports-'));
+  const report = { metadata: { version: '0.15.0', integration: 'vite' }, resources: [{ kind: 'asset', name: 'dist/a.js', type: 'script', uncompressed: 9 }], connections: [{ kind: 'entrypoint', source: 'dist/a.js', target: 'index.html' }] };
+  const build = `import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+mkdirSync('dist', { recursive: true }); mkdirSync('reports/sonda', { recursive: true });
+writeFileSync('dist/index.html', '<script src=a.js></script>'); writeFileSync('dist/a.js', readFileSync('src/a.js'));
+let i = 0; while (existsSync('reports/sonda/sonda_' + i + '.json')) i++;
+for (const type of ['json', 'html']) writeFileSync('reports/sonda/sonda_' + i + '.' + type, ${JSON.stringify(JSON.stringify(report))});`;
+  mkdirSync(join(root, 'src'));
+  const files: Record<string, string> = { 'package.json': JSON.stringify({ name: 'app', type: 'module', scripts: { build: 'node build.mjs' }, devDependencies: { sonda: '0.15.0' }, bloatless: { sonda: 'reports/sonda' } }), 'build.mjs': build, 'src/a.js': 'let a = 1', 'index.html': '', '.gitignore': 'node_modules\ndist\n' };
+  for (const [f, text] of Object.entries(files)) writeFileSync(join(root, f), text);
+  for (const args of [['init', '-q'], ['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x']]) spawnSync('git', args, { cwd: root });
+  const check = () => {
+    const run = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(import.meta.dirname, '../src/cli.ts'), '--json', root], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout).fromCache;
+  };
+  assert.deepEqual([check(), check(), check()], [false, true, true]);
+  writeFileSync(join(root, 'src/a.js'), 'let a = 22');
+  assert.deepEqual([check(), check()], [false, true]);
+  assert.equal(readdirSync(join(root, 'reports/sonda')).length, 4, 'two builds, each with two files');
 });

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { detectProject, type Brief, type Budget, type Finding as StayfastFinding, type MeasureContext, type MeasurementPlugin, type Project } from 'stayfast';
-import { findSondaReport, sondaAdapter } from './adapters/sonda.ts';
+import { findSondaReport, sondaAdapter, sondaReports } from './adapters/sonda.ts';
 import { analyze } from './analyze.ts';
 import { explain } from './explain.ts';
 import type { Finding, ModuleMap, Report } from './types.ts';
@@ -48,6 +48,7 @@ export function bloatless(options: BloatlessOptions = {}): MeasurementPlugin {
       const project = detectProject(root, 'bloatless');
       if (!project.deps.sonda && !options.sonda) throw new Error(setupHelp(project));
     },
+    outputs: (root) => sondaReports(root, options.sonda ?? '.sonda'),
     async measure(ctx) {
       const map = readMap(ctx, options);
       const text = JSON.stringify(map);
