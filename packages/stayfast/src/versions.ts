@@ -206,7 +206,7 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
     const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
     // Git has to ignore the folder with the built pages, in case app.dir names one with source in it.
     const { dir } = options.config.app;
-    if (dir && ignoresFolder(project.root, dir)) outputs.add(join(project.root, dir));
+    if (dir && ignoresFolder(project.root, dir)) outputs.add(resolve(project.root, dir));
     const key = fingerprint(project, settingsKey(options, plugins), outputs);
     const file = join(cache, `measure-${key}.json`);
     if (!options.noCache && existsSync(file)) {

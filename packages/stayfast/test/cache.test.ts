@@ -182,9 +182,10 @@ async function check(dir: string, o = options('node build.mjs')): Promise<[strin
 
 test('files that every build rewrites outside the usual folders leave the cache alone', async () => {
   const www = "for (const d of ['www', 'www/assets']) mkdirSync(d, { recursive: true }); writeFileSync('www/index.html', text); writeFileSync(`www/assets/${text}.js`, text);";
-  const pages = options('node build.mjs', 'www');
+  const pages = (folder: string) => options('node build.mjs', folder);
   for (const [dir, o] of [
-    [app({ build: BUILD + www, ignore: 'www\n' }), pages],
+    [app({ build: BUILD + www, ignore: 'www\n' }), pages('www')],
+    [app({ build: BUILD + www, ignore: 'www\n' }), pages('www/')],
     [app({ build: `${BUILD}writeFileSync('tsconfig.app.tsbuildinfo', text);`, ignore: '*.tsbuildinfo\n' }), options('node build.mjs')],
   ] as const) {
     for (const text of ['one', 'three']) {
