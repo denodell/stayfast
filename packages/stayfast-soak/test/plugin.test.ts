@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { Journey, MeasureContext } from 'stayfast';
 import type { Page } from '@playwright/test';
 import type { SoakResult } from 'playwright-soak-test';
-import { briefOf, findingOf, leakPerPass, pick, runSteps, slug, soak, valuesOf } from '../src/plugin.ts';
+import { briefOf, fileNames, findingOf, inOrder, isPlaying, leakPerPass, pick, runSteps, slug, soak, turns, valuesOf } from '../src/plugin.ts';
 
 const saved = () => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures/leak.json'), 'utf8')) as { result: SoakResult; report: string };
 const leak = () => saved().result;
@@ -144,4 +144,72 @@ test('the plugin soaks loop journeys at night, against a budget of no leaks', as
   mkdirSync(join(root, 'cache/soak'), { recursive: true });
   writeFileSync(join(root, 'cache/soak/Open_and_close_the_drawer.json'), JSON.stringify(saved()));
   assert.match((await plugin.explain!(finding, ctx))!.detail!, /Memory leak detected/);
+});
+
+test('only things that end are waited for', () => {
+  const page = globalThis as unknown as { document?: unknown; HTMLMediaElement?: unknown };
+  class Media {
+    shadowRoot = null;
+    paused = false;
+    ended = false;
+    loop = false;
+    constructor(state = {}) {
+      Object.assign(this, state);
+    }
+  }
+  const time = {};
+  const animation = (state = {}) => ({ playState: 'running', timeline: time, effect: { getComputedTiming: () => ({ endTime: 200 }) }, ...state });
+  const root = (animations: unknown[], elements: unknown[] = []) => ({ timeline: time, getAnimations: () => animations, querySelectorAll: () => elements });
+  const playing = (animations: unknown[], elements?: unknown[]) => {
+    page.document = root(animations, elements);
+    return isPlaying();
+  };
+  page.HTMLMediaElement = Media;
+  try {
+    assert.equal(playing([]), false);
+    assert.equal(playing([animation()]), true);
+    assert.equal(playing([animation({ playState: 'finished' }), animation({ playState: 'paused' })]), false);
+    assert.equal(playing([animation({ effect: { getComputedTiming: () => ({ endTime: Infinity }) } })]), false, 'a spinner');
+    assert.equal(playing([animation({ timeline: {} })]), false, 'an animation tied to scrolling');
+    assert.equal(playing([], [{ shadowRoot: root([], [{ shadowRoot: root([animation()]) }]) }]), true, 'inside nested shadow roots');
+    assert.equal(playing([], [new Media()]), true);
+    assert.equal(playing([], [new Media({ loop: true }), new Media({ paused: true }), new Media({ ended: true })]), false);
+  } finally {
+    delete page.document;
+    delete page.HTMLMediaElement;
+  }
+});
+
+test('a few journeys run at once, and their results stay in order', async () => {
+  let running = 0;
+  let most = 0;
+  const results = await inOrder([30, 5, 20, 1, 10], 2, async (ms, i) => {
+    most = Math.max(most, ++running);
+    await new Promise((done) => setTimeout(done, ms));
+    running--;
+    return `${i}: ${ms}`;
+  });
+  assert.equal(most, 2);
+  assert.deepEqual(results, ['0: 30', '1: 5', '2: 20', '3: 1', '4: 10']);
+});
+
+test('journeys take turns to read their heap snapshots', async () => {
+  const turn = turns();
+  const log: string[] = [];
+  await Promise.all(
+    ['a', 'b', 'c'].map(async (name) => {
+      const finish = await turn();
+      log.push(`${name} starts`);
+      await new Promise((done) => setTimeout(done, 5));
+      log.push(`${name} ends`);
+      finish();
+    }),
+  );
+  assert.deepEqual(log, ['a starts', 'a ends', 'b starts', 'b ends', 'c starts', 'c ends']);
+});
+
+test('each journey gets its own file, even on a disk that ignores case', () => {
+  const named = (...names: string[]) => fileNames(names.map((name) => ({ ...journey, name })));
+  assert.deepEqual(named('Open the drawer', 'Search'), ['Open_the_drawer', 'Search']);
+  assert.deepEqual(named('Open & close', 'Open / close', 'open close', 'Open_close-2'), ['Open_close', 'Open_close-2', 'open_close-3', 'Open_close-2-2']);
 });
