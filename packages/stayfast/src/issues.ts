@@ -133,10 +133,8 @@ export async function postIssues(brand: Brand, env: NodeJS.ProcessEnv, issues: P
   const repo = env.GITHUB_REPOSITORY;
   const tracking = brand.command;
   const open: { body?: string; html_url: string }[] = [];
-  for (let page = 1; page <= 10; page++) {
-    const batch: any[] = await call('GET', `/repos/${repo}/issues?state=open&labels=${encodeURIComponent(tracking)}&per_page=100&page=${page}`);
+  for await (const batch of call.pages(`/repos/${repo}/issues?state=open&labels=${encodeURIComponent(tracking)}`)) {
     open.push(...batch.filter((i) => !i.pull_request && hasLabel(i, tracking)));
-    if (batch.length < 100) break;
   }
   let labelReady = false;
   for (const issue of issues) {

@@ -28,6 +28,8 @@ export class BuildGraph {
   readonly staticIn = new Map<string, string[]>();
   readonly dynamicIn = new Map<string, string[]>();
   readonly chunksByFile: Map<string, ChunkNode>;
+  /** Only the last page's, as keeping hundreds of pages' takes gigabytes. */
+  routes?: Routes;
 
   constructor(map: ModuleMap) {
     this.map = map;
@@ -79,6 +81,11 @@ export class Page {
     return this.graph.map.hasImportGraph && this.entry.modules.length > 0;
   }
 
+  private get routes(): Routes {
+    if (this.graph.routes?.page !== this) this.graph.routes = new Routes(this);
+    return this.graph.routes;
+  }
+
   /** Modules reachable from this page's entry through normal (non-lazy) imports. */
   reach(blocked?: (from: string, to: string) => boolean): Set<string> {
     if (!blocked && this.reachCache) return this.reachCache;
@@ -99,17 +106,52 @@ export class Page {
   /**
    * How much leaves the first load if the given imports stopped being normal
    * imports: everything that can only be reached through them.
+   *
+   * `targets` are the modules those imports lead to. A module can only leave if
+   * its shortest path from the entry goes through one of them, so naming them
+   * saves walking the rest of the page.
    */
-  dropIfBlocked(blocked: (from: string, to: string) => boolean): { bytes: number; modules: string[] } {
-    const before = this.reach();
-    const after = this.reach(blocked);
+  dropIfBlocked(
+    blocked: (from: string, to: string) => boolean,
+    targets: Iterable<string> = this.reach(),
+  ): { bytes: number; modules: string[] } {
+    const { routes } = this;
+    const { ids, number, imports } = routes;
+    const AT_RISK = 1;
+    const STAYS = 2;
+    const state = new Uint8Array(ids.length);
+
+    const atRisk: number[] = [];
+    const risk = (n: number) => {
+      if (state[n]) return;
+      state[n] = AT_RISK;
+      atRisk.push(n);
+    };
+    for (const id of targets) if (number.has(id)) risk(number.get(id)!);
+    for (let i = 0; i < atRisk.length; i++) for (const n of routes.foundThrough(atRisk[i]!)) risk(n);
+
+    // What stays: an entry, a module something outside still imports, and everything those import.
+    const stays: number[] = [];
+    const stay = (n: number) => {
+      state[n] = STAYS;
+      stays.push(n);
+    };
+    for (const id of this.entry.modules) if (state[number.get(id)!] === AT_RISK) stay(number.get(id)!);
+    for (const n of atRisk) {
+      if (state[n] === AT_RISK && routes.importers(n).some((from) => !state[from] && !blocked(ids[from]!, ids[n]!))) stay(n);
+    }
+    for (let i = 0; i < stays.length; i++) {
+      const from = stays[i]!;
+      for (const to of imports[from]!) if (state[to] === AT_RISK && !blocked(ids[from]!, ids[to]!)) stay(to);
+    }
+
+    // Add up in the order reach() found them, so the total rounds the same whatever the targets were.
     const modules: string[] = [];
     let bytes = 0;
-    for (const id of before) {
-      if (after.has(id)) continue;
-      const share = this.shares.get(id);
+    for (const n of Uint32Array.from(atRisk).sort()) {
+      const share = state[n] === AT_RISK ? this.shares.get(ids[n]!) : undefined;
       if (share === undefined) continue;
-      modules.push(id);
+      modules.push(ids[n]!);
       bytes += share;
     }
     return { bytes, modules };
@@ -154,6 +196,56 @@ export class Page {
     const dynamicAt = new Set<number>();
     dynamicHops.forEach((d, i) => d && dynamicAt.add(i + 1));
     return { chain, dynamicAt };
+  }
+}
+
+/** A page's modules as numbers, in the order reach() finds them, and the shortest path from the entry to each. */
+class Routes {
+  readonly page: Page;
+  readonly ids: string[];
+  readonly number: Map<string, number>;
+  readonly imports: number[][];
+  private readonly importersCache: number[][];
+  /** Nearest the entry first, which puts the modules found through the same one next to each other. */
+  private readonly nearest: number[];
+  private readonly foundFrom: Uint32Array;
+  private readonly foundTo: Uint32Array;
+
+  constructor(page: Page) {
+    this.page = page;
+    this.ids = [...page.reach()];
+    this.number = new Map(this.ids.map((id, n) => [id, n]));
+    this.imports = this.ids.map((id) => (page.graph.staticOut.get(id) ?? []).map((to) => this.number.get(to)!));
+
+    this.importersCache = new Array(this.ids.length);
+
+    this.nearest = [...new Set(page.entry.modules)].map((id) => this.number.get(id)!);
+    this.foundFrom = new Uint32Array(this.ids.length);
+    this.foundTo = new Uint32Array(this.ids.length);
+    const seen = new Uint8Array(this.ids.length);
+    for (const n of this.nearest) seen[n] = 1;
+    for (let i = 0; i < this.nearest.length; i++) {
+      const from = this.nearest[i]!;
+      this.foundFrom[from] = this.nearest.length;
+      for (const to of this.imports[from]!) {
+        if (seen[to]) continue;
+        seen[to] = 1;
+        this.nearest.push(to);
+      }
+      this.foundTo[from] = this.nearest.length;
+    }
+  }
+
+  /** The modules whose shortest path has this one just before them. */
+  foundThrough(n: number): number[] {
+    return this.nearest.slice(this.foundFrom[n], this.foundTo[n]);
+  }
+
+  /** The modules on this page that import this one. */
+  importers(n: number): number[] {
+    return (this.importersCache[n] ??= (this.page.graph.staticIn.get(this.ids[n]!) ?? [])
+      .map((id) => this.number.get(id))
+      .filter((from) => from !== undefined));
   }
 }
 

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { list } from '../format.ts';
@@ -46,6 +46,30 @@ export function findSondaReport(root: string, path: string, since = 0): string |
     if (browser !== -1) return unnamed[browser];
   }
   return unnamed[0] ?? reports[0];
+}
+
+/** Every report a build has written to the folder, or the file itself, and the HTML version beside each. */
+export function sondaReports(root: string, path: string): string[] {
+  const abs = resolve(root, path);
+  const stat = statSync(abs, { throwIfNoEntry: false });
+  if (!stat) return [];
+  const files = stat.isFile() ? [abs] : readdirSync(abs).filter((f) => f.endsWith('.json')).map((f) => join(abs, f));
+  return files.filter(isReport).flatMap((f) => [f, f.replace(/\.json$/, '.html')]);
+}
+
+/** Goes by how the file starts, since a folder can hold hundreds of large reports, or be given as "." with other files in it. */
+function isReport(path: string): boolean {
+  let file: number | undefined;
+  try {
+    file = openSync(path, 'r');
+    const start = Buffer.alloc(300);
+    readSync(file, start);
+    return /^\s*\{\s*"metadata"\s*:\s*\{\s*"version"\s*:.*"integration"\s*:/s.test(start.toString());
+  } catch {
+    return false;
+  } finally {
+    if (file !== undefined) closeSync(file);
+  }
 }
 
 function readReport(path: string): SondaReport | undefined {

@@ -117,6 +117,8 @@ export interface MeasurementPlugin {
   budgets?: Budget[];
   /** Throws with setup help when something the plugin needs is missing, before anything is built. */
   preflight?(root: string): void;
+  /** Full paths of files that builds wrote for this plugin, such as reports, so they aren't taken for source. */
+  outputs?(root: string): string[];
   measure?(ctx: MeasureContext): Promise<Measurement>;
   explain?(finding: Finding, ctx: MeasureContext): Promise<Brief | undefined>;
   collect?(dir: string): Promise<Measurement>;
