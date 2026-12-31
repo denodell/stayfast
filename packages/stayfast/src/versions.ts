@@ -53,8 +53,11 @@ function settingsKey(options: MeasureOptions, plugins: MeasurementPlugin[]): str
   return JSON.stringify([options.brand.version, plugins.map((p) => p.id).sort(), options.config.app, env]);
 }
 
-/** A cheap fingerprint of everything that changes a build: config files by content, source files by size and modified time. */
-export function fingerprint(project: Project, extra: string): string {
+/**
+ * A cheap fingerprint of everything that changes a build: config files by content, source files by
+ * size and modified time. Outputs are the full paths of files the plugins had the build write.
+ */
+export function fingerprint(project: Project, extra: string, outputs = new Set<string>()): string {
   const hash = createHash('sha256');
   hash.update(`${extra}\n`);
   for (const f of project.configFiles) hash.update(f + '\n').update(readFileSync(f));
@@ -74,7 +77,7 @@ export function fingerprint(project: Project, extra: string): string {
       if (SKIP_DIRS.has(name) || (dot && !name.startsWith('.env'))) continue;
       const p = join(dir, name);
       const st = statSync(p, { throwIfNoEntry: false });
-      if (!st) continue;
+      if (!st || outputs.has(p)) continue;
       const target = entry.isSymbolicLink() ? realpathSync(p) : undefined;
       if (target) hash.update(`${p} -> ${target}\n`);
       if (!st.isDirectory()) hash.update(`${p}\n${st.size}\n${st.mtimeMs}\n`);
@@ -89,7 +92,7 @@ export function fingerprint(project: Project, extra: string): string {
     if (skipped !== -1 && !dirs.slice(0, skipped).includes('src')) continue;
     const p = join(project.root, path);
     const st = statSync(p, { throwIfNoEntry: false });
-    if (st?.isFile()) hash.update(`${p}\n${st.size}\n${st.mtimeMs}\n`);
+    if (st?.isFile() && !outputs.has(p)) hash.update(`${p}\n${st.size}\n${st.mtimeMs}\n`);
   }
   return hash.digest('hex').slice(0, 16);
 }
@@ -200,7 +203,8 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
     const project = detectProject(root, options.brand.command);
     const plugins = options.plugins ?? quickPlugins(options.config);
     const cache = cacheDir(project.root, options.brand);
-    const key = fingerprint(project, settingsKey(options, plugins));
+    const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
+    const key = fingerprint(project, settingsKey(options, plugins), outputs);
     const file = join(cache, `measure-${key}.json`);
     if (!options.noCache && existsSync(file)) {
       const cached: VersionMeasurement = JSON.parse(readFileSync(file, 'utf8'));

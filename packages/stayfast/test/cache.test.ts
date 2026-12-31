@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { STAYFAST } from '../src/brand.ts';
+import type { MeasurementPlugin } from '../src/contract.ts';
 import { detectProject } from '../src/project.ts';
 import { fingerprint, measureCommit, measureCurrent, type MeasureOptions } from '../src/versions.ts';
 import { git } from './app.ts';
@@ -66,12 +67,13 @@ test('the fingerprint covers tracked files with names that are usually left out'
     'dist/a.js': '1',
     'dist/.vite/manifest.json': '1',
     'packages/ui/build/c.js': '1',
+    '.reports/0.json': '1',
     '.gitignore': '.eslintcache\n',
   });
   git(dir, 'init', '-q');
   git(dir, 'add', '-A');
-  const key = () => fingerprint(detectProject(dir), '');
-  for (const [file, counts] of Object.entries({ '.swcrc': true, '.vitepress/config.js': true, 'src/build/a.js': true, 'src/ui/coverage/b.js': true, '.vitepress/dist/index.html': false, '.eslintcache': false, 'dist/a.js': false, 'dist/.vite/manifest.json': false, 'packages/ui/build/c.js': false })) {
+  const key = () => fingerprint(detectProject(dir), '', new Set([join(dir, '.reports/0.json')]));
+  for (const [file, counts] of Object.entries({ '.swcrc': true, '.vitepress/config.js': true, 'src/build/a.js': true, 'src/ui/coverage/b.js': true, '.vitepress/dist/index.html': false, '.eslintcache': false, 'dist/a.js': false, 'dist/.vite/manifest.json': false, 'packages/ui/build/c.js': false, '.reports/0.json': false })) {
     const before = key();
     writeFileSync(join(dir, file), 'edited');
     assert.equal(key() !== before, counts, file);
@@ -102,4 +104,32 @@ test('a measurement is found again only with the same build settings and public 
     delete process.env.SOME_TERMINAL_ID;
   }
   assert.deepEqual(await run('node build.mjs'), ['', '', true], 'going back finds the first pages');
+});
+
+test("reports a plugin had the build write don't count as changes, wherever they go", async () => {
+  const dir = folder({
+    'src/app.txt': 'one',
+    'build.mjs': `import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+for (const d of ['dist', 'reports/sonda']) mkdirSync(d, { recursive: true });
+writeFileSync('dist/index.html', readFileSync('src/app.txt'));
+for (const d of ['reports/sonda', 'src']) writeFileSync(d + '/report_' + readdirSync(d).length + '.json', '{}');`,
+  });
+  const plugin: MeasurementPlugin = {
+    id: 'text',
+    name: 'Text',
+    metrics: [],
+    needs: { build: true },
+    outputs: (root) => ['reports/sonda', 'src'].map((d) => join(root, d)).filter((d) => existsSync(d)).flatMap((d) => readdirSync(d).filter((f) => f.startsWith('report_')).map((f) => join(d, f))),
+    measure: async (ctx) => ({ values: [], findings: [], notes: [readFileSync(join(ctx.build!.dir!, 'index.html'), 'utf8')] }),
+  };
+  const options: MeasureOptions = { brand: STAYFAST, config: { app: { build: 'node build.mjs' }, reference: 'fresh', journeys: [], plugins: [plugin] } };
+  const check = async () => {
+    const m = await measureCurrent(dir, options);
+    return [m.results.text!.notes![0], m.fromCache];
+  };
+  assert.deepEqual([await check(), await check()], [['one', false], ['one', true]]);
+  writeFileSync(join(dir, 'src/app.txt'), 'three');
+  assert.deepEqual([await check(), await check()], [['three', false], ['three', true]], 'an edit beside the reports');
+  writeFileSync(join(dir, 'reports/sonda/notes.md'), 'x');
+  assert.deepEqual(await check(), ['three', false], 'only the reports are left out');
 });
