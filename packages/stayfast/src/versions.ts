@@ -7,7 +7,7 @@ import type { Brand } from './brand.ts';
 import type { StayfastConfig } from './config.ts';
 import type { MeasureContext, Measurement, MeasurementPlugin } from './contract.ts';
 import { childEnv } from './env.ts';
-import { addWorktree, gitInfo, removeWorktree, trackedFiles } from './git.ts';
+import { addWorktree, gitInfo, ignoresFolder, removeWorktree, trackedFiles } from './git.ts';
 import { detectProject, type Project } from './project.ts';
 import { serve } from './browser.ts';
 
@@ -55,7 +55,7 @@ function settingsKey(options: MeasureOptions, plugins: MeasurementPlugin[]): str
 
 /**
  * A cheap fingerprint of everything that changes a build: config files by content, source files by
- * size and modified time. Outputs are the full paths of files the plugins had the build write.
+ * size and modified time. Outputs are the full paths of files and folders that builds write.
  */
 export function fingerprint(project: Project, extra: string, outputs = new Set<string>()): string {
   const hash = createHash('sha256');
@@ -74,7 +74,7 @@ export function fingerprint(project: Project, extra: string, outputs = new Set<s
     for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
       const { name } = entry;
       const dot = name.startsWith('.');
-      if (SKIP_DIRS.has(name) || (dot && !name.startsWith('.env'))) continue;
+      if (SKIP_DIRS.has(name) || name.endsWith('.tsbuildinfo') || (dot && !name.startsWith('.env'))) continue;
       const p = join(dir, name);
       const st = statSync(p, { throwIfNoEntry: false });
       if (!st || outputs.has(p)) continue;
@@ -204,6 +204,9 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
     const plugins = options.plugins ?? quickPlugins(options.config);
     const cache = cacheDir(project.root, options.brand);
     const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
+    // Git has to ignore the folder with the built pages, in case app.dir names one with source in it.
+    const { dir } = options.config.app;
+    if (dir && ignoresFolder(project.root, dir)) outputs.add(join(project.root, dir));
     const key = fingerprint(project, settingsKey(options, plugins), outputs);
     const file = join(cache, `measure-${key}.json`);
     if (!options.noCache && existsSync(file)) {
