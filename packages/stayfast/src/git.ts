@@ -77,3 +77,15 @@ export async function discardWorktree({ top, path }: Worktree): Promise<void> {
   }
   await run('prune');
 }
+
+/** The files git tracks in a folder, relative to it. None without a repository. */
+export function trackedFiles(dir: string): string[] {
+  const res = spawnSync('git', ['ls-files', '-z'], { cwd: dir, encoding: 'utf8', env: childEnv(), maxBuffer: 1 << 30 });
+  return res.status === 0 ? res.stdout.split('\0').filter(Boolean) : [];
+}
+
+/** Whether git ignores everything in a folder. No when it ignores the project too, since that says nothing about the folder. */
+export function ignoresFolder(root: string, folder: string): boolean {
+  const res = spawnSync('git', ['check-ignore', 'package.json', `${folder}/`], { cwd: root, encoding: 'utf8', env: childEnv() });
+  return res.stdout === `${folder}/\n`;
+}

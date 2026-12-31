@@ -34,6 +34,8 @@ export function eagerPackages(page: Page): Finding[] {
     dirs.set(pkg.dir, entry);
   }
 
+  const contents = modulesUnder(new Set(dirs.keys()), reach);
+
   // Packages installed more than once need their version to tell them apart.
   const dirsPerName = new Map<string, Set<string>>();
   for (const m of graph.modules.values()) {
@@ -55,7 +57,7 @@ export function eagerPackages(page: Page): Finding[] {
     if (importers.size === 0) continue;
 
     const inside = (id: string) => id.startsWith(dir + '/');
-    const { bytes, modules: dropped } = page.dropIfBlocked((from, to) => inside(to) && !inside(from));
+    const { bytes, modules: dropped } = page.dropIfBlocked((from, to) => inside(to) && !inside(from), contents.get(dir));
     if (bytes < MIN_EAGER_BYTES) continue;
 
     const version = [...modules].map((id) => graph.modules.get(id)?.package?.version)[0];
@@ -77,6 +79,26 @@ export function eagerPackages(page: Page): Finding[] {
   return findings;
 }
 
+/** The modules inside each folder, at any depth: a package can have others installed inside it. */
+function modulesUnder(dirs: Set<string>, ids: Iterable<string>): Map<string, string[]> {
+  const out = new Map([...dirs].map((dir): [string, string[]] => [dir, []]));
+  // Modules mostly sit next to each other, so work out each parent folder once.
+  const around = new Map<string, string[]>();
+  for (const id of ids) {
+    const parent = id.slice(0, id.lastIndexOf('/') + 1);
+    let found = around.get(parent);
+    if (!found) {
+      found = [];
+      for (let i = parent.indexOf('/'); i !== -1; i = parent.indexOf('/', i + 1)) {
+        if (dirs.has(parent.slice(0, i))) found.push(parent.slice(0, i));
+      }
+      around.set(parent, found);
+    }
+    for (const dir of found) out.get(dir)!.push(id);
+  }
+  return out;
+}
+
 /**
  * "Lazy load that isn't": something is loaded with import() in one place but
  * imported normally somewhere else, so it ends up in the first download anyway.
@@ -89,7 +111,7 @@ export function defeatedLazyLoads(page: Page): Finding[] {
 
   for (const [to, lazyImporters] of graph.dynamicIn) {
     if (!reach.has(to) || !page.shares.has(to)) continue;
-    const { bytes, modules: dropped } = page.dropIfBlocked((_from, t) => t === to);
+    const { bytes, modules: dropped } = page.dropIfBlocked((_from, t) => t === to, [to]);
     if (bytes < MIN_DEFEATED_BYTES) continue;
 
     const pkg = graph.modules.get(to)?.package;

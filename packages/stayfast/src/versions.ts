@@ -1,13 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Brand } from './brand.ts';
 import type { StayfastConfig } from './config.ts';
 import type { MeasureContext, Measurement, MeasurementPlugin } from './contract.ts';
 import { childEnv } from './env.ts';
-import { addWorktree, gitInfo, removeWorktree } from './git.ts';
+import { addWorktree, gitInfo, ignoresFolder, removeWorktree, trackedFiles } from './git.ts';
 import { detectProject, type Project } from './project.ts';
 import { serve } from './browser.ts';
 
@@ -31,6 +31,8 @@ export interface MeasureOptions {
 }
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', '.output', '.svelte-kit', 'coverage', '.cache', '.turbo', '.vite', '.sonda']);
+/** Paths that the walk over the source leaves out. */
+const LEFT_OUT = /(^|\/)(\.|(node_modules|dist|build|out|coverage)\/)/;
 const SITE_DIRS = ['dist', 'build', 'out', '.output/public', 'dist/browser', 'build/client'];
 
 /** One folder per project, so projects that share a node_modules folder never overwrite or prune each other's results. */
@@ -42,37 +44,56 @@ export function quickPlugins(config: StayfastConfig, nightly = false): Measureme
   return config.plugins.filter((p) => nightly || p.schedule !== 'nightly');
 }
 
-function pluginsKey(plugins: MeasurementPlugin[]): string {
-  return plugins.map((p) => p.id).sort().join('+');
+/** Variables that frameworks copy into the pages they build. */
+const PUBLIC_ENV = /^(VITE|NEXT_PUBLIC|REACT_APP|VUE_APP|NUXT|GATSBY|PUBLIC|EXPO_PUBLIC|NG_APP)_/;
+
+/** What a measurement depends on besides the app's files. */
+function settingsKey(options: MeasureOptions, plugins: MeasurementPlugin[]): string {
+  const env = Object.entries(process.env).filter(([name]) => PUBLIC_ENV.test(name)).sort();
+  return JSON.stringify([options.brand.version, plugins.map((p) => p.id).sort(), options.config.app, env]);
 }
 
-/** A cheap fingerprint of everything that changes a build: config files by content, source files by size and modified time. */
-export function fingerprint(project: Project, extra: string): string {
+/**
+ * A cheap fingerprint of everything that changes a build: config files by content, source files by
+ * size and modified time. Outputs are the full paths of files and folders that builds write.
+ */
+export function fingerprint(project: Project, extra: string, outputs = new Set<string>()): string {
   const hash = createHash('sha256');
   hash.update(`${extra}\n`);
   for (const f of project.configFiles) hash.update(f + '\n').update(readFileSync(f));
-  let count = 0;
-  const walk = (dir: string) => {
-    let names: string[];
+  // Links to folders are followed once each, so a link back up the tree doesn't loop.
+  const seen = new Set<string>();
+  const walk = (dir: string, real: string) => {
+    seen.add(real);
+    let entries;
     try {
-      names = readdirSync(dir).sort();
+      entries = readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    for (const name of names) {
-      if (count > 50_000) return;
-      if (SKIP_DIRS.has(name) || name.startsWith('.')) continue;
+    for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const { name } = entry;
+      const dot = name.startsWith('.');
+      if (SKIP_DIRS.has(name) || name.endsWith('.tsbuildinfo') || (dot && !name.startsWith('.env'))) continue;
       const p = join(dir, name);
       const st = statSync(p, { throwIfNoEntry: false });
-      if (!st) continue;
-      if (st.isDirectory()) walk(p);
-      else {
-        count++;
-        hash.update(`${p}\n${st.size}\n${st.mtimeMs}\n`);
-      }
+      if (!st || outputs.has(p)) continue;
+      const target = entry.isSymbolicLink() ? realpathSync(p) : undefined;
+      if (target) hash.update(`${p} -> ${target}\n`);
+      if (!st.isDirectory()) hash.update(`${p}\n${st.size}\n${st.mtimeMs}\n`);
+      else if (!dot && !(target && seen.has(target))) walk(p, target ?? join(real, name));
     }
   };
-  walk(project.root);
+  walk(project.root, realpathSync(project.root));
+  // Files git tracks count anyway, such as .swcrc and src/build/a.js, except for build output outside src.
+  for (const path of trackedFiles(project.root).filter((f) => LEFT_OUT.test(f))) {
+    const dirs = path.split('/').slice(0, -1);
+    const skipped = dirs.findIndex((d) => SKIP_DIRS.has(d));
+    if (skipped !== -1 && !dirs.slice(0, skipped).includes('src')) continue;
+    const p = join(project.root, path);
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (st?.isFile() && !outputs.has(p)) hash.update(`${p}\n${st.size}\n${st.mtimeMs}\n`);
+  }
   return hash.digest('hex').slice(0, 16);
 }
 
@@ -180,7 +201,11 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
     const project = detectProject(root, options.brand.command);
     const plugins = options.plugins ?? quickPlugins(options.config);
     const cache = cacheDir(project.root, options.brand);
-    const key = fingerprint(project, `${options.brand.version}|${pluginsKey(plugins)}`);
+    const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
+    // Git has to ignore the folder with the built pages, in case app.dir names one with source in it.
+    const { dir } = options.config.app;
+    if (dir && ignoresFolder(project.root, dir)) outputs.add(resolve(project.root, dir));
+    const key = fingerprint(project, settingsKey(options, plugins), outputs);
     const file = join(cache, `measure-${key}.json`);
     if (!options.noCache && existsSync(file)) {
       const cached: VersionMeasurement = JSON.parse(readFileSync(file, 'utf8'));
@@ -197,18 +222,21 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
   });
 }
 
-function referencePath(root: string, options: MeasureOptions, plugins: MeasurementPlugin[], sha: string): string {
-  return join(cacheDir(root, options.brand), `base-${sha}-${createHash('sha256').update(pluginsKey(plugins)).digest('hex').slice(0, 8)}.json`);
+/** Where a commit's measurement goes. Each set of settings has its own, so going back to earlier ones never mixes two builds. */
+function referencePaths(root: string, options: MeasureOptions, plugins: MeasurementPlugin[], sha: string): { file: string; site: string; artifacts: string } {
+  const cache = cacheDir(root, options.brand);
+  const name = `${sha}-${createHash('sha256').update(settingsKey(options, plugins)).digest('hex').slice(0, 8)}`;
+  return { file: join(cache, `base-${name}.json`), site: join(cache, `site-${name}`), artifacts: join(cache, 'artifacts', `base-${name}`) };
 }
 
 function saveReference(root: string, options: MeasureOptions, plugins: MeasurementPlugin[], sha: string, result: VersionMeasurement) {
-  const site = join(cacheDir(root, options.brand), `site-${sha.slice(0, 12)}`);
+  const { file, site } = referencePaths(root, options, plugins, sha);
   let copy: VersionMeasurement = { ...result, commit: sha };
   if (result.site && existsSync(result.site) && result.site !== site) {
     copySite(result.site, site);
     copy = { ...copy, site };
   }
-  writeWhole(referencePath(root, options, plugins, sha), JSON.stringify(copy));
+  writeWhole(file, JSON.stringify(copy));
 }
 
 /** Measure a commit: from the cache, or by building it in a temporary git worktree. */
@@ -216,7 +244,8 @@ export async function measureCommit(root: string, sha: string, options: MeasureO
   return withStdoutOnStderr(async () => {
     const project = detectProject(root, options.brand.command);
     const plugins = options.plugins ?? quickPlugins(options.config);
-    const cached = referencePath(project.root, options, plugins, sha);
+    const paths = referencePaths(project.root, options, plugins, sha);
+    const cached = paths.file;
     if (!options.noCache && existsSync(cached)) {
       const m: VersionMeasurement = JSON.parse(readFileSync(cached, 'utf8'));
       if (!m.site || existsSync(m.site)) return m;
@@ -240,8 +269,8 @@ export async function measureCommit(root: string, sha: string, options: MeasureO
           options,
           plugins,
           'reference',
-          join(cache, 'artifacts', `base-${sha.slice(0, 12)}`),
-          join(cache, `site-${sha.slice(0, 12)}`),
+          paths.artifacts,
+          paths.site,
           sha,
         );
       } catch (err) {
