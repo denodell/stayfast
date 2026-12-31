@@ -133,3 +133,120 @@ for (const d of ['reports/sonda', 'src']) writeFileSync(d + '/report_' + readdir
   writeFileSync(join(dir, 'reports/sonda/notes.md'), 'x');
   assert.deepEqual(await check(), ['three', false], 'only the reports are left out');
 });
+
+function write(dir: string, files: Record<string, string>) {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(join(dir, path, '..'), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+}
+
+/** Copies src/app.txt to the built page, so a stale measurement shows as old text. */
+const BUILD = `import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+const text = readFileSync('src/app.txt', 'utf8');
+mkdirSync('dist', { recursive: true });
+writeFileSync('dist/index.html', text);
+`;
+
+function app(options: { files?: Record<string, string>; build?: string; ignore?: string } = {}): string {
+  const dir = folder({ 'src/app.txt': 'one', 'build.mjs': options.build ?? BUILD, '.gitignore': `node_modules\ndist\n${options.ignore ?? ''}`, ...options.files });
+  git(dir, 'init', '-q');
+  commit(dir);
+  return dir;
+}
+
+function commit(dir: string): string {
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-qm', 'x');
+  return git(dir, 'rev-parse', 'HEAD').stdout.trim();
+}
+
+const text: MeasurementPlugin = {
+  id: 'text',
+  name: 'Text',
+  metrics: [],
+  needs: { build: true },
+  async measure(ctx) {
+    writeFileSync(join(ctx.cacheDir, 'text.txt'), 'x');
+    return { values: [], findings: [], notes: [readFileSync(join(ctx.build!.dir!, 'index.html'), 'utf8')] };
+  },
+};
+
+const options = (build: string, dir?: string): MeasureOptions => ({ brand: STAYFAST, config: { app: { build, ...(dir ? { dir } : {}) }, reference: 'fresh', journeys: [], plugins: [text] } });
+
+/** The text that was measured, and whether it took a build. */
+async function check(dir: string, o = options('node build.mjs')): Promise<[string, 'built' | 'saved']> {
+  const m = await measureCurrent(dir, o);
+  return [m.results.text!.notes![0]!, m.fromCache ? 'saved' : 'built'];
+}
+
+test('files that every build rewrites outside the usual folders leave the cache alone', async () => {
+  const www = "for (const d of ['www', 'www/assets']) mkdirSync(d, { recursive: true }); writeFileSync('www/index.html', text); writeFileSync(`www/assets/${text}.js`, text);";
+  const pages = options('node build.mjs', 'www');
+  for (const [dir, o] of [
+    [app({ build: BUILD + www, ignore: 'www\n' }), pages],
+    [app({ build: `${BUILD}writeFileSync('tsconfig.app.tsbuildinfo', text);`, ignore: '*.tsbuildinfo\n' }), options('node build.mjs')],
+  ] as const) {
+    for (const text of ['one', 'three']) {
+      write(dir, { 'src/app.txt': text });
+      assert.deepEqual([await check(dir, o), await check(dir, o)], [[text, 'built'], [text, 'saved']]);
+    }
+  }
+});
+
+test('a folder given as app.dir is source unless git ignores it and not the project', async () => {
+  const build = "import { readFileSync, writeFileSync } from 'node:fs'; writeFileSync('src/index.html', readFileSync('src/app.txt'));";
+  const dir = app({ build });
+  const inside = join(app({ files: { 'apps/web/package.json': '{}', 'apps/web/src/app.txt': 'one', 'apps/web/build.mjs': build }, ignore: 'apps\n' }), 'apps/web');
+  for (const d of [dir, inside]) {
+    const o = options('node build.mjs', 'src');
+    await check(d, o);
+    write(d, { 'src/app.txt': 'edited' });
+    assert.deepEqual(await check(d, o), ['edited', 'built']);
+  }
+});
+
+// These gave wrong results in an earlier version that looked measurements up by content.
+test('a build that reads a file and then writes it again is measured with what it wrote', async () => {
+  const dir = app({ build: BUILD.replace("'dist/index.html', text", "'dist/index.html', readFileSync('src/gen.txt')") + "writeFileSync('src/gen.txt', text);", files: { 'src/gen.txt': 'one' } });
+  for (const [before, text] of [['one', 'two'], ['two', 'three']] as const) {
+    write(dir, { 'src/app.txt': text });
+    assert.deepEqual([await check(dir), await check(dir)], [[before, 'built'], [text, 'built']]);
+  }
+});
+
+test('a commit is measured from a checkout of its own, without what earlier builds left behind', async () => {
+  const dir = app({ build: BUILD.replace("'dist/index.html', text", "`dist/${text}.js`, ''") + "writeFileSync('dist/index.html', readdirSync('dist').filter((f) => f.endsWith('.js')).join());" , files: {} });
+  write(dir, { 'build.mjs': readFileSync(join(dir, 'build.mjs'), 'utf8').replace('mkdirSync,', 'mkdirSync, readdirSync,') });
+  await check(dir);
+  write(dir, { 'src/app.txt': 'two' });
+  assert.deepEqual(await check(dir), ['one.js,two.js', 'built']);
+  const m = await measureCommit(dir, commit(dir), options('node build.mjs'));
+  assert.equal(m.results.text!.notes![0], 'two.js');
+});
+
+test('an undone edit is measured again, since something else could have changed meanwhile', async () => {
+  const dir = app({ build: BUILD.replace("'dist/index.html', text", "'dist/index.html', text + readFileSync('.data/flags.txt')"), files: { '.data/flags.txt': ' small' }, ignore: '.data\n' });
+  assert.deepEqual(await check(dir), ['one small', 'built']);
+  write(dir, { 'src/app.txt': 'two' });
+  await check(dir);
+  write(dir, { 'src/app.txt': 'one', '.data/flags.txt': ' larger' });
+  assert.deepEqual(await check(dir), ['one larger', 'built']);
+});
+
+test('an edit to a file that the build writes too is measured', async () => {
+  const during = join(folder({}), 'during.txt');
+  const dir = app({
+    build: `import { existsSync } from 'node:fs';\n${BUILD.replace("'dist/index.html', text", "'dist/index.html', text + readFileSync('de.txt')")}writeFileSync('de.txt', readFileSync('de.txt'));
+if (existsSync(${JSON.stringify(during)})) writeFileSync('de.txt', readFileSync(${JSON.stringify(during)}));`,
+    files: { 'de.txt': ' a' },
+  });
+  for (const text of ['1', '2']) {
+    write(dir, { 'src/app.txt': text });
+    await check(dir);
+  }
+  writeFileSync(during, ' edited');
+  write(dir, { 'src/app.txt': '3' });
+  assert.deepEqual(await check(dir), ['3 a', 'built']);
+  assert.deepEqual(await check(dir), ['3 edited', 'built']);
+});
