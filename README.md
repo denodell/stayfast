@@ -135,6 +135,8 @@ The repo also has an [agent skill](https://github.com/denodell/stayfast/blob/mai
 
 `bloatless review 1` writes the prompt for that second agent: the finding the change set out to fix, the `verify` receipt, the change itself, and the risks to check, such as a lazy load that makes a click slower. The second agent starts with none of the first agent's context, so it judges the change by what's in the prompt.
 
+Straight after a `verify` that passed, `review` uses that result instead of running the tests, type check and Chrome again, and the prompt says how long ago it finished. It does this for up to five minutes, and only when the options are the same and no file in the repository has changed, including ignored files and `node_modules`. It can't see a change anywhere else, such as in a database your tests use. `bloatless review --no-cache` runs everything again.
+
 With Claude Code, you can copy the `skills/bloatless` folder into your project's `.claude/skills` folder.
 
 ## Comment on every pull request
@@ -202,7 +204,7 @@ bloatless mcp [folder]         Start the MCP server, the same as bloatless-mcp
 
 --all          Show every finding, not just the top 3
 --json         Print machine-readable output
---no-cache     Measure again even if nothing changed
+--no-cache     Measure again even if nothing changed. In review, run verify again
 --base <ref>   The commit verify compares against, HEAD by default
 --no-tests     Skip the tests in verify
 --no-types     Skip the type check in verify

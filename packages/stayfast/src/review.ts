@@ -6,7 +6,8 @@ import { explainFinding, type Explanation } from './explain.ts';
 import { gitInfo, resolveRef } from './git.ts';
 import { detectProject } from './project.ts';
 import { formatVerify } from './receipt.ts';
-import { verify, type VerifyResult } from './verify.ts';
+import { savedVerify } from './saved.ts';
+import { verify, type VerifyOptions, type VerifyResult } from './verify.ts';
 import { measureCommit, quickPlugins } from './versions.ts';
 
 export interface ReviewPacket {
@@ -14,6 +15,8 @@ export interface ReviewPacket {
   explanation?: Explanation;
   change: string;
   receipt: VerifyResult;
+  /** Set when the receipt came from a verify that had just passed: when it finished. */
+  reused?: { finishedAt: string; secondsAgo: number };
   notes: string[];
   /** Everything above as one prompt for a reviewer agent that has seen none of the work. */
   prompt: string;
@@ -29,6 +32,8 @@ export interface ReviewOptions {
   types?: boolean;
   browser?: boolean;
   nightly?: boolean;
+  /** Run verify again, even straight after one that passed. */
+  fresh?: boolean;
   onStatus?: (message: string) => void;
 }
 
@@ -37,12 +42,13 @@ const MAX_CHANGE = 60_000;
 export async function prepareReview(dir: string, options: ReviewOptions): Promise<ReviewPacket> {
   const { brand, config } = options;
   const project = detectProject(dir, brand.command);
-  if (!gitInfo(project.root)) throw new Error('review needs a git repository, so it can show the reviewer the change.');
+  const git = gitInfo(project.root);
+  if (!git) throw new Error('review needs a git repository, so it can show the reviewer the change.');
   const ref = options.base ?? 'HEAD';
   const sha = resolveRef(project.root, ref);
   if (!sha) throw new Error(`Couldn't find the commit "${ref}".`);
 
-  const receipt = await verify(project.root, {
+  const verifyOptions: VerifyOptions = {
     brand,
     config,
     ...(options.base ? { base: options.base } : {}),
@@ -51,7 +57,10 @@ export async function prepareReview(dir: string, options: ReviewOptions): Promis
     ...(options.browser === false ? { browser: false } : {}),
     ...(options.nightly ? { nightly: true } : {}),
     ...(options.onStatus ? { onStatus: options.onStatus } : {}),
-  });
+  };
+  const saved = options.fresh ? undefined : savedVerify(project, git, sha, verifyOptions);
+  const receipt = saved?.result ?? (await verify(project.root, verifyOptions));
+  const reused = saved && { finishedAt: new Date(saved.finishedAt).toISOString(), secondsAgo: Math.round((Date.now() - saved.finishedAt) / 1000) };
   const plugins = quickPlugins(config, options.nightly);
   let explanation: Explanation | undefined;
   if (options.finding) {
@@ -72,10 +81,10 @@ export async function prepareReview(dir: string, options: ReviewOptions): Promis
       config.plugins.filter((p) => !explanation || p.id === explanation.plugin).flatMap((p) => p.reviewNotes ?? []),
     ),
   ];
-  return { ...(explanation ? { explanation } : {}), change, receipt, notes, prompt: reviewPrompt(brand, explanation, change, receipt, notes) };
+  return { ...(explanation ? { explanation } : {}), change, receipt, ...(reused ? { reused } : {}), notes, prompt: reviewPrompt(brand, explanation, change, receipt, notes, reused?.secondsAgo) };
 }
 
-export function reviewPrompt(brand: Brand, explanation: Explanation | undefined, change: string, receipt: VerifyResult, notes: string[]): string {
+export function reviewPrompt(brand: Brand, explanation: Explanation | undefined, change: string, receipt: VerifyResult, notes: string[], secondsAgo?: number): string {
   const out: string[] = [
     'You are reviewing a performance change another agent made. You have none of its context, on purpose: judge the change only by what is below.',
     '',
@@ -91,7 +100,20 @@ export function reviewPrompt(brand: Brand, explanation: Explanation | undefined,
     out.push('', 'Steps it was given:', ...explanation.brief.steps.map((s, i) => `${i + 1}. ${s}`));
   }
   if (notes.length) out.push('', '## Risks to check for this kind of change', ...notes.map((n) => `- ${n}`));
-  out.push('', '## The verify receipt', '', '```', formatVerify(brand, receipt), '```');
+  out.push('', '## The verify receipt');
+  if (secondsAgo !== undefined) {
+    out.push(
+      '',
+      `This is the result of the verify that finished ${ago(secondsAgo)}. No file in the repository has changed since, so its checks weren't run again. ` +
+        `A change outside the repository, such as in a database, wouldn't show. To run every check again, use ${brand.command} review --no-cache, or call the review tool with fresh: true.`,
+    );
+  }
+  out.push('', '```', formatVerify(brand, receipt), '```');
   out.push('', '## The change', '', '```diff', change || '(no change)', '```');
   return out.join('\n');
+}
+
+function ago(seconds: number): string {
+  const [n, unit] = seconds < 60 ? [seconds, 'second'] : [Math.round(seconds / 60), 'minute'];
+  return `${n} ${unit}${n === 1 ? '' : 's'} ago`;
 }

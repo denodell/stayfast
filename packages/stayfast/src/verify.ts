@@ -6,6 +6,7 @@ import type { StayfastConfig } from './config.ts';
 import type { MeasurementPlugin } from './contract.ts';
 import { gitInfo, resolveRef } from './git.ts';
 import { detectProject } from './project.ts';
+import { startSaving } from './saved.ts';
 import { formatDelta, formatValue, list } from './units.ts';
 import { measureCommit, measureCurrent, quickPlugins } from './versions.ts';
 
@@ -75,6 +76,7 @@ export async function verify(dir: string, options: VerifyOptions): Promise<Verif
     };
   }
 
+  const save = startSaving(project, git, sha, options);
   const measureOptions = { brand: options.brand, config: options.config, plugins, onStatus: status };
   const before = await measureCommit(project.root, sha, measureOptions);
   status('Measuring your changes');
@@ -105,7 +107,9 @@ export async function verify(dir: string, options: VerifyOptions): Promise<Verif
     }
   }
 
-  return decide({ ref, sha }, compareVersions(before, after, plugins), plugins, tests, types, browser);
+  const result = decide({ ref, sha }, compareVersions(before, after, plugins), plugins, tests, types, browser);
+  save(result);
+  return result;
 }
 
 function pagesOf(before: { results: Record<string, { values: { subject: { kind: string; key: string } }[] }> }, after: typeof before, plugins: MeasurementPlugin[]): string[] {

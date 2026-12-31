@@ -66,7 +66,7 @@ export function toolsFor(runtime: Runtime) {
       name: 'review',
       title: 'Prepare a review',
       description:
-        'Write a prompt for a second agent to review the change: the finding it set out to fix, the verify receipt, the change itself and the risks to check. Give the prompt to an agent with none of your context, and keep the change only if it approves.',
+        'Write a prompt for a second agent to review the change: the finding it set out to fix, the verify receipt, the change itself and the risks to check. Give the prompt to an agent with none of your context, and keep the change only if it approves. Straight after a verify that passed with the same options, it uses that result if no file has changed, and says so.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -74,6 +74,7 @@ export function toolsFor(runtime: Runtime) {
           finding: { type: ['string', 'number'], description: 'The number or id of the finding the change was meant to fix, as listed before the change.' },
           base: { type: 'string', description: 'Commit to compare against, such as where a branch started. Defaults to HEAD.' },
           nightly: { type: 'boolean', description: 'Include the plugins that normally only run at night. Defaults to false.' },
+          fresh: { type: 'boolean', description: 'Run every check again, even straight after a verify that passed. Defaults to false.' },
         },
       },
       annotations: { readOnlyHint: true },
@@ -151,6 +152,7 @@ export function createServer(runtime: Runtime, defaultFolder = process.cwd()): S
           ...(args?.finding !== undefined ? { finding: String(args.finding) } : {}),
           ...(typeof args?.base === 'string' ? { base: args.base } : {}),
           ...(args?.nightly === true ? { nightly: true } : {}),
+          ...(args?.fresh === true ? { fresh: true } : {}),
         });
         return { text: packet.prompt, structured: packet };
       }

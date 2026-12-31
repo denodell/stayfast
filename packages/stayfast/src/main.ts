@@ -102,7 +102,7 @@ Options
   --all          Show every finding, not just the top 3
   --json         Print machine-readable output
   --nightly      Include the plugins that normally only run at night
-  --no-cache     Measure again even if nothing changed
+  --no-cache     Measure again even if nothing changed. In review, run verify again
   --base <ref>   Commit to compare against in verify (default: HEAD) or issues
   --no-tests     Don't run tests in verify
   --no-types     Don't run the type check in verify
@@ -184,6 +184,7 @@ export async function runCli(argv: string[], runtime: Runtime): Promise<number> 
         ...(parsed.tests === false ? { tests: false } : {}),
         ...(parsed.types === false ? { types: false } : {}),
         ...(parsed.browser === false ? { browser: false } : {}),
+        fresh: parsed.noCache,
         onStatus: status,
       });
       out(packet.prompt, packet);

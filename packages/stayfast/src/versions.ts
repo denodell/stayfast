@@ -30,7 +30,7 @@ export interface MeasureOptions {
   onStatus?: (message: string) => void;
 }
 
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', '.output', '.svelte-kit', 'coverage', '.cache', '.turbo', '.vite', '.sonda']);
+export const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', '.output', '.svelte-kit', 'coverage', '.cache', '.turbo', '.vite', '.sonda']);
 /** Paths that the walk over the source leaves out. */
 const LEFT_OUT = /(^|\/)(\.|(node_modules|dist|build|out|coverage)\/)/;
 const SITE_DIRS = ['dist', 'build', 'out', '.output/public', 'dist/browser', 'build/client'];
@@ -197,16 +197,22 @@ async function measureIn(
   return { ...(commit ? { commit } : {}), ...(site ? { site } : {}), results, dirs };
 }
 
+/** Full paths of the files and folders that builds write. */
+export function outputsOf(project: Project, config: StayfastConfig, plugins: MeasurementPlugin[]): Set<string> {
+  const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
+  // Git has to ignore the folder with the built pages, in case app.dir names one with source in it.
+  const { dir } = config.app;
+  if (dir && ignoresFolder(project.root, dir)) outputs.add(resolve(project.root, dir));
+  return outputs;
+}
+
 /** Measure the code as it is now. A second run with nothing changed comes from the cache. */
 export async function measureCurrent(root: string, options: MeasureOptions): Promise<VersionMeasurement & { fromCache: boolean }> {
   return withStdoutOnStderr(async () => {
     const project = detectProject(root, options.brand.command);
     const plugins = options.plugins ?? quickPlugins(options.config);
     const cache = cacheDir(project.root, options.brand);
-    const outputs = new Set(plugins.flatMap((p) => p.outputs?.(project.root) ?? []));
-    // Git has to ignore the folder with the built pages, in case app.dir names one with source in it.
-    const { dir } = options.config.app;
-    if (dir && ignoresFolder(project.root, dir)) outputs.add(resolve(project.root, dir));
+    const outputs = outputsOf(project, options.config, plugins);
     const key = fingerprint(project, settingsKey(options, plugins), outputs);
     const file = join(cache, `measure-${key}.json`);
     if (!options.noCache && existsSync(file)) {
