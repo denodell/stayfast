@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { commentMarker, type Brand } from './brand.ts';
 import type { StayfastConfig } from './config.ts';
 import { childEnv } from './env.ts';
@@ -101,12 +102,47 @@ export async function runCi(dir: string, options: CiOptions): Promise<CiResult> 
   return { markdown, exitCode: failing > 0 && !reason ? 1 : 0, ...(reason ? { reason } : {}), ...(commentUrl ? { commentUrl } : {}) };
 }
 
+/**
+ * How long to wait before giving up. The silences start again whenever something arrives, so a slow
+ * connection that's still working never reaches them, however big the reply. Tests shorten them.
+ */
+export const LIMITS = {
+  /** GitHub ends an API request that takes it more than 10 seconds. */
+  apiSilenceSeconds: 30,
+  /** A server can be quiet for a while before it sends a big commit. */
+  gitSilenceSeconds: 300,
+  /** Git only notices silence over HTTP. This ends a fetch that hangs over SSH. */
+  gitTotalSeconds: 3600,
+  /** The wait before trying again. It doubles for the next try. */
+  retrySeconds: 1,
+};
+
+const API_TRIES = 3;
+/** A silent fetch takes five minutes to fail, so it only gets one more try. */
+const GIT_TRIES = 2;
+/** What git says about a dropped connection, a timeout or a 5xx. */
+const TRANSIENT_GIT_ERROR = /too slow|timed out|timeout|RPC failed|disconnect|early EOF|empty reply|could not resolve host|failed to connect|couldn't connect|connection (reset|refused|closed)|returned error: 5\d\d/i;
+
 /** actions/checkout fetches one commit by default, so fetch the base if it's missing. */
 export function ensureCommit(root: string, sha: string, status: (m: string) => void) {
   if (resolveRef(root, sha)) return;
   status(`Fetching ${sha.slice(0, 7)}`);
-  const res = spawnSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', sha], { cwd: root, encoding: 'utf8', env: childEnv() });
-  if (res.status !== 0 || !resolveRef(root, sha)) throw new Error(`Couldn't fetch the base commit ${sha.slice(0, 7)}: ${(res.stderr ?? '').trim()}`);
+  const silence = ['-c', 'http.lowSpeedLimit=1', '-c', `http.lowSpeedTime=${LIMITS.gitSilenceSeconds}`];
+  let stderr = '';
+  let tooLong = false;
+  for (let n = 1; n <= GIT_TRIES; n++) {
+    const res = spawnSync('git', [...silence, 'fetch', '--no-tags', '--depth=1', 'origin', sha], { cwd: root, encoding: 'utf8', env: childEnv(), timeout: LIMITS.gitTotalSeconds * 1000 });
+    if (res.status === 0 && resolveRef(root, sha)) return;
+    stderr = (res.stderr ?? '').trim();
+    tooLong = (res.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+    if (tooLong || !TRANSIENT_GIT_ERROR.test(stderr)) break;
+    if (n < GIT_TRIES) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LIMITS.retrySeconds * 1000);
+  }
+  const why =
+    tooLong || /too slow|timed out|timeout/i.test(stderr)
+      ? `git fetch ${tooLong ? `was still running after ${LIMITS.gitTotalSeconds / 60} minutes` : 'timed out'}. Check the connection to the origin remote, then run it again. If it keeps happening, fetch the commit first, such as with fetch-depth: 0 in actions/checkout.\n${stderr}`.trim()
+      : stderr;
+  throw new Error(`Couldn't fetch the base commit ${sha.slice(0, 7)}: ${why}`);
 }
 
 function footer(brand: Brand): string {
@@ -161,6 +197,16 @@ export function formatMarkdown(brand: Brand, result: VerifyResult, reason?: stri
   return lines.join('\n');
 }
 
+/** A failure that may not happen again. */
+class TransientError extends Error {}
+
+/** fetch throws a TypeError for a dropped connection, and also for a bad URL, which will never work. */
+const isTransient = (err: unknown) => err instanceof TransientError || (err instanceof TypeError && !!(err.cause as NodeJS.ErrnoException | undefined)?.code && !/URL/.test(err.message));
+
+const MAX_PAGES = 10;
+/** GitHub asks clients to go easy on requests at the same time, so only a few. */
+const PAGES_AT_ONCE = 5;
+
 /** A GitHub REST API caller. `permission` names what the workflow needs when GitHub answers 403. */
 export function github(brand: Brand, env: NodeJS.ProcessEnv, permission: string) {
   const api = (env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, '');
@@ -171,14 +217,71 @@ export function github(brand: Brand, env: NodeJS.ProcessEnv, permission: string)
     'user-agent': `${brand.command}/${brand.version}`,
     'x-github-api-version': '2022-11-28',
   };
-  return async (method: string, path: string, payload?: object): Promise<any> => {
-    const res = await fetch(`${api}${path}`, { method, headers, body: payload ? JSON.stringify(payload) : undefined });
-    if (!res.ok) {
-      const hint = res.status === 403 ? ` The workflow needs "${permission}" permission.` : '';
-      throw new Error(`GitHub API ${method} ${path} returned ${res.status}.${hint}`);
+  const send = async (method: string, path: string, payload?: object, signal?: AbortSignal): Promise<{ data: any; link: string }> => {
+    const silence = new AbortController();
+    const timer = setTimeout(() => silence.abort(), LIMITS.apiSilenceSeconds * 1000);
+    try {
+      const res = await fetch(`${api}${path}`, { method, headers, body: payload ? JSON.stringify(payload) : undefined, signal: AbortSignal.any([silence.signal, ...(signal ? [signal] : [])]) });
+      if (!res.ok) {
+        const hint = res.status === 403 ? ` The workflow needs "${permission}" permission.` : '';
+        throw new (res.status >= 500 ? TransientError : Error)(`GitHub API ${method} ${path} returned ${res.status}.${hint}`);
+      }
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of res.body ?? []) {
+        timer.refresh();
+        chunks.push(chunk);
+      }
+      return { data: JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))), link: res.headers.get('link') ?? '' };
+    } catch (err) {
+      if (!silence.signal.aborted) throw err;
+      throw new TransientError(`GitHub API ${method} ${path} timed out: nothing arrived for ${LIMITS.apiSilenceSeconds} seconds. Check the connection and githubstatus.com, then run it again.`);
+    } finally {
+      clearTimeout(timer);
     }
-    return res.json();
   };
+  /** Only reads get another try. A write that seemed to fail may have gone through, and would post twice. */
+  const request: typeof send = async (method, path, payload, signal) => {
+    for (let n = 1; ; n++) {
+      try {
+        return await send(method, path, payload, signal);
+      } catch (err) {
+        if (method !== 'GET' || n === API_TRIES || !isTransient(err)) throw err;
+        await sleep(LIMITS.retrySeconds * 1000 * 2 ** (n - 1), undefined, { signal });
+      }
+    }
+  };
+  const call = async (method: string, path: string, payload?: object): Promise<any> => (await request(method, path, payload)).data;
+
+  /**
+   * A list's pages in order, up to MAX_PAGES. When the first reply's Link header says how many there are,
+   * the rest load PAGES_AT_ONCE at a time. Without that, each page loads after the one before.
+   * Leaving the loop early cancels the pages still loading.
+   */
+  async function* pages(path: string): AsyncGenerator<any[]> {
+    const stop = new AbortController();
+    const get = (page: number) => request('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, undefined, stop.signal);
+    try {
+      const first = await get(1);
+      yield first.data;
+      const last = Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(first.link)?.[1]) || undefined;
+      const end = Math.min(last ?? MAX_PAGES, MAX_PAGES);
+      let more = last !== undefined || first.data.length === 100;
+      for (let page = 2; page <= end && more; ) {
+        const batch = Array.from({ length: last ? Math.min(PAGES_AT_ONCE, end - page + 1) : 1 }, (_, i) => get(page + i));
+        // A page that fails is reported when its turn comes, and not at all if the loop has ended by then.
+        for (const reply of batch) reply.catch(() => {});
+        for (const reply of batch) {
+          const { data } = await reply;
+          yield data;
+          more = last !== undefined || data.length === 100;
+        }
+        page += batch.length;
+      }
+    } finally {
+      stop.abort();
+    }
+  }
+  return Object.assign(call, { pages });
 }
 
 /** Update the comment posted before, or post a new one. */
@@ -187,10 +290,9 @@ async function upsertComment(brand: Brand, env: NodeJS.ProcessEnv, issue: number
   const call = github(brand, env, 'pull-requests: write');
   const marker = commentMarker(brand);
   let existing: any;
-  for (let page = 1; page <= 10 && !existing; page++) {
-    const comments: any[] = await call('GET', `/repos/${repo}/issues/${issue}/comments?per_page=100&page=${page}`);
+  for await (const comments of call.pages(`/repos/${repo}/issues/${issue}/comments`)) {
     existing = comments.find((c) => typeof c.body === 'string' && c.body.startsWith(marker));
-    if (comments.length < 100) break;
+    if (existing) break;
   }
   const saved = existing
     ? await call('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body })
