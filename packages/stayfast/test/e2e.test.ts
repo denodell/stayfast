@@ -326,8 +326,12 @@ test('the MCP server runs the tools over stdio and keeps build logs off stdout',
   ].map((m) => JSON.stringify(m));
   const child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', cli, 'mcp', dir], { env: { ...process.env, NO_COLOR: '1' } });
   let stdout = '';
-  child.stdout.on('data', (d) => (stdout += d));
-  child.stdin.end([...lines, 'not json', ''].join('\n'));
+  // Closing stdin means the client has gone, so keep it open until every reply is in.
+  child.stdout.on('data', (d) => {
+    stdout += d;
+    if (stdout.split('\n').length > 15) child.stdin.end();
+  });
+  child.stdin.write([...lines, 'not json', ''].join('\n'));
   await new Promise((r) => child.on('close', r));
   const replies = stdout.trim().split('\n').map((l) => JSON.parse(l));
   const by = (id: number | null) => replies.find((r) => r.id === id);

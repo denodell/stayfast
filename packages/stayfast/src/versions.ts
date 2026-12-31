@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Brand } from './brand.ts';
@@ -159,9 +159,7 @@ async function measureIn(
     runBuild(project, config);
     const found = findSite(project, config, startedAt);
     if (found) {
-      rmSync(siteCopy, { recursive: true, force: true });
-      mkdirSync(siteCopy, { recursive: true });
-      cpSync(found, siteCopy, { recursive: true });
+      copySite(found, siteCopy);
       site = siteCopy;
     }
     build = { startedAt, ...(found ? { dir: found } : {}) };
@@ -216,7 +214,7 @@ export async function measureCurrent(root: string, options: MeasureOptions): Pro
     // A copy per fingerprint, so a cached result never points at pages built from other code.
     const result = await measureIn(project, options, plugins, 'candidate', join(cache, 'artifacts', key), join(cache, 'artifacts', key, 'site'));
     mkdirSync(cache, { recursive: true });
-    writeFileSync(file, JSON.stringify(result));
+    writeWhole(file, JSON.stringify(result));
     // A clean checkout doubles as the reference for this commit.
     const git = gitInfo(project.root);
     if (git?.clean) saveReference(project.root, options, plugins, git.head, result);
@@ -235,11 +233,10 @@ function saveReference(root: string, options: MeasureOptions, plugins: Measureme
   const { file, site } = referencePaths(root, options, plugins, sha);
   let copy: VersionMeasurement = { ...result, commit: sha };
   if (result.site && existsSync(result.site) && result.site !== site) {
-    rmSync(site, { recursive: true, force: true });
-    cpSync(result.site, site, { recursive: true });
+    copySite(result.site, site);
     copy = { ...copy, site };
   }
-  writeFileSync(file, JSON.stringify(copy));
+  writeWhole(file, JSON.stringify(copy));
 }
 
 /** Measure a commit: from the cache, or by building it in a temporary git worktree. */
@@ -285,7 +282,7 @@ export async function measureCommit(root: string, sha: string, options: MeasureO
         );
       }
       mkdirSync(cache, { recursive: true });
-      writeFileSync(cached, JSON.stringify(result));
+      writeWhole(cached, JSON.stringify(result));
       pruneOld(cache);
       return result;
     } finally {
@@ -302,6 +299,21 @@ function pruneOld(cache: string) {
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
     .slice(3);
   for (const p of old) rmSync(p, { recursive: true, force: true });
+}
+
+/** Written to the side and renamed, so a run killed midway never leaves half a file that a later run trusts. */
+function writeWhole(file: string, text: string) {
+  writeFileSync(`${file}.tmp`, text);
+  renameSync(`${file}.tmp`, file);
+}
+
+/** The same for a folder of built pages. */
+function copySite(from: string, to: string) {
+  rmSync(`${to}.tmp`, { recursive: true, force: true });
+  mkdirSync(`${to}.tmp`, { recursive: true });
+  cpSync(from, `${to}.tmp`, { recursive: true });
+  rmSync(to, { recursive: true, force: true });
+  renameSync(`${to}.tmp`, to);
 }
 
 function linkIfMissing(target: string, path: string) {
