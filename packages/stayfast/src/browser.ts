@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { freemem, platform, totalmem } from 'node:os';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Journey, Step } from './contract.ts';
@@ -109,13 +110,15 @@ export async function checkInBrowser(root: string, beforeDir: string, afterDir: 
   const networks = puppeteer.PredefinedNetworkConditions ?? puppeteer.default?.PredefinedNetworkConditions;
   const args = ['--no-first-run', '--no-default-browser-check'];
   if (process.getuid?.() === 0) args.push('--no-sandbox');
-  let browser: any;
-  try {
-    browser = await launch.call(puppeteer.default ?? puppeteer, {
+  const start = () =>
+    launch.call(puppeteer.default ?? puppeteer, {
       headless: true,
       args,
       ...(executablePath ? { executablePath } : { channel: 'chrome' }),
     });
+  let browser: any;
+  try {
+    browser = await start();
   } catch (err) {
     return skipped(`Couldn't start Chrome: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}. Set CHROME_PATH to its location.`);
   }
@@ -123,14 +126,17 @@ export async function checkInBrowser(root: string, beforeDir: string, afterDir: 
   const before = await serve(beforeDir);
   const after = await serve(afterDir);
   try {
-    // Pages: compare errors on the after build with the before build.
-    const pages: PageCheck[] = [];
-    for (const page of options.pages) {
-      status(`Loading ${page} in Chrome`);
-      const a = await loadAndCollect(browser, after.url + page);
-      const b = await loadAndCollect(browser, before.url + page);
-      const known = new Set(b.map(strip));
-      pages.push({ page, newErrors: a.filter((e) => !known.has(strip(e))) });
+    // Pages: compare errors on the after build with the before build. Every page is closed again before anything is timed.
+    const { pages, again } = await checkPages(browser, before.url, after.url, options.pages, status);
+    if (again.length) {
+      // Chrome asks for some files only once, such as a missing favicon, so it takes a new browser to see the same errors.
+      await browser.close();
+      browser = undefined;
+      browser = await start();
+      for (const check of again) {
+        status(`Loading ${check.page} in Chrome again, on its own`);
+        check.newErrors = await confirm(browser, before.url + check.page, after.url + check.page, check.newErrors);
+      }
     }
 
     // Interactions: time them on a throttled connection, so a lazy chunk's download shows.
@@ -168,8 +174,122 @@ function strip(message: string): string {
   return message.replace(/http:\/\/127\.0\.0\.1:\d+/g, '').replace(/\b[\w-]+-[A-Za-z0-9_-]{8}\.js\b/g, '[chunk].js');
 }
 
-async function loadAndCollect(browser: any, url: string): Promise<string[]> {
-  const page = await browser.newPage();
+/** The most pages open at once. Sixteen was no faster than eight, and used more memory. */
+const MOST_AT_ONCE = 8;
+/** When pages take longer than this to load, fewer are opened at once, so a slow machine isn't overrun. */
+const LOAD_TARGET_MS = 2_000;
+/** Memory to allow for each open page, and how much to leave free. A small page takes about 50 MB, and a heavy one several times that. */
+const PAGE_MEMORY = 256 * 1024 ** 2;
+const SPARE_MEMORY = 500 * 1024 ** 2;
+/** A page still loading after this long was held up, so its timeout may not be its own fault. */
+const HELD_UP_MS = 10_000;
+
+interface PageLoad {
+  errors: string[];
+  /** True when it never finished loading, and other pages may be why. */
+  heldUp: boolean;
+}
+
+/**
+ * Loads pages side by side, and finds the errors that are new on the after build.
+ * The pages in `again` had other pages open beside them, and have to be loaded on
+ * their own before their errors are reported, so a busy machine can't fail a page.
+ */
+async function checkPages(browser: any, before: string, after: string, paths: string[], status: (message: string) => void): Promise<{ pages: PageCheck[]; again: PageCheck[] }> {
+  const pages: PageCheck[] = paths.map((page) => ({ page, newErrors: [] }));
+  const again = new Set<PageCheck>();
+  await sideBySide(pages, async (check, onLoad, wasCrowded) => {
+    status(`Loading ${check.page} in Chrome`);
+    const a = await loadAndCollect(browser, after + check.page, onLoad);
+    let heldUp = a.heldUp;
+    // With no errors on the after build, none can be new, so the before build isn't needed.
+    if (a.errors.length) {
+      const b = await loadAndCollect(browser, before + check.page, onLoad);
+      check.newErrors = newErrors(a.errors, b.errors);
+      heldUp ||= b.heldUp;
+    }
+    if (wasCrowded() && (check.newErrors.length || heldUp)) again.add(check);
+  });
+  return { pages, again: pages.filter((check) => again.has(check)) };
+}
+
+/** The new errors on a page loaded on its own. An error that comes and goes gets three chances to come back. */
+async function confirm(browser: any, before: string, after: string, suspects: string[]): Promise<string[]> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const a = await loadAndCollect(browser, after);
+    const b = a.errors.length ? await loadAndCollect(browser, before) : a;
+    const found = newErrors(a.errors, b.errors);
+    if (found.length) return found;
+    // A page that loads now was only held up by the others.
+    suspects = newErrors(suspects, a.errors).filter((e) => !e.startsWith(NOT_LOADED));
+    if (!suspects.length) break;
+  }
+  return [];
+}
+
+/** Runs work for every item, with as many open at once as the machine keeps up with. The first page to load sets the pace. */
+async function sideBySide<T>(items: T[], work: (item: T, onLoad: (ms: number) => void, wasCrowded: () => boolean) => Promise<void>): Promise<void> {
+  const queue = [...items];
+  const open = new Set<{ crowded: boolean }>();
+  const most = Math.max(1, Math.min(MOST_AT_ONCE, Math.floor(machineMemory() / 2 / PAGE_MEMORY)));
+  let limit = 1;
+  await new Promise<void>((done, fail) => {
+    const next = () => {
+      if (!queue.length && !open.size) done();
+      while (queue.length && open.size < limit && (!open.size || hasSpareMemory())) {
+        const slot = { crowded: open.size > 0 };
+        for (const other of open) other.crowded = true;
+        open.add(slot);
+        const onLoad = (ms: number) => {
+          limit = Math.max(1, Math.min(most, Math.floor((LOAD_TARGET_MS * open.size) / ms)));
+          next();
+        };
+        work(queue.shift()!, onLoad, () => slot.crowded).then(() => {
+          open.delete(slot);
+          next();
+        }, (err) => {
+          queue.length = 0;
+          fail(err);
+        });
+      }
+    };
+    next();
+  });
+}
+
+/** Memory this process may use. Containers are often allowed less than the machine has. */
+function machineMemory(): number {
+  const allowed = process.constrainedMemory?.() || Infinity;
+  return Math.min(totalmem(), allowed);
+}
+
+/** Only Linux counts memory it can take back from its file cache as free, so elsewhere this can't tell. */
+function hasSpareMemory(): boolean {
+  return platform() !== 'linux' || freemem() > SPARE_MEMORY;
+}
+
+/** Errors on the after build that the before build didn't have. */
+function newErrors(after: string[], before: string[]): string[] {
+  const known = new Set(before.map(strip));
+  return after.filter((e) => !known.has(strip(e)));
+}
+
+const NOT_LOADED = "Page didn't load: ";
+
+/**
+ * Loads a page as a first visit, in a browser context of its own. Pages that share a context hide
+ * each other, and Chrome doesn't run animation frames in a hidden page, so errors there would be missed.
+ */
+async function loadAndCollect(browser: any, url: string, onLoad?: (ms: number) => void): Promise<PageLoad> {
+  // Puppeteer 21 and older have the same call under its earlier name.
+  const context = await (browser.createBrowserContext ?? browser.createIncognitoBrowserContext).call(browser);
+  const page = await context.newPage();
+  const started = Date.now();
+  let loadMs: number | undefined;
+  page.once('load', () => {
+    loadMs = Date.now() - started;
+    onLoad?.(loadMs);
+  });
   const errors: string[] = [];
   page.on('console', (m: any) => {
     if (m.type() === 'error') errors.push(`Console error: ${m.text()}`);
@@ -186,14 +306,28 @@ async function loadAndCollect(browser: any, url: string): Promise<string[]> {
     // A 404 is also reported as an aborted request; one line is enough.
     if (!failedUrls.has(r.url())) errors.push(`Request failed: ${r.url()} (${r.failure()?.errorText ?? 'failed'})`);
   });
+  // A crashed page never goes idle, so without this it would take the whole 30 seconds to report the same thing.
+  let crashed = false;
+  const crash = new Promise<never>((_, fail) => {
+    page.once('error', () => {
+      crashed = true;
+      fail(new Error('Navigation timeout of 30000 ms exceeded'));
+    });
+  });
+  crash.catch(() => {});
+  let heldUp = false;
   try {
-    await page.goto(url, { waitUntil: 'networkidle0', timeout: 30_000 });
+    await Promise.race([page.goto(url, { waitUntil: 'networkidle0', timeout: 30_000 }), crash]);
   } catch (err) {
-    errors.push(`Page didn't load: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+    errors.push(`${NOT_LOADED}${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+    // Too many open pages can also run a page out of memory.
+    heldUp = crashed || (loadMs ?? Infinity) > HELD_UP_MS;
+    if (loadMs === undefined && !crashed) onLoad?.(30_000);
   }
   await page.close();
+  await context.close();
   // Chrome logs a console error for every failed request too; one line each is enough.
-  return [...new Set(errors.filter((e) => !/^Console error: Failed to load resource/.test(e)))];
+  return { errors: [...new Set(errors.filter((e) => !/^Console error: Failed to load resource/.test(e)))], heldUp };
 }
 
 async function timeInteraction(browser: any, origin: string, it: Journey, runs: number, network: unknown): Promise<number> {
