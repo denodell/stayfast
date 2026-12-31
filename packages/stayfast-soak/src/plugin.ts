@@ -102,9 +102,20 @@ export function soak(options: SoakPluginOptions = {}): MeasurementPlugin {
       };
 
       try {
-        const all = await inOrder(journeys, atOnce, soakOne);
-        // If Chrome dies, opening the next journey's page fails. When every journey was already open, nothing else would say so.
-        if (atOnce > 1 && !browser.isConnected()) throw new Error('Chrome closed before the soak test finished.');
+        // Opens a page rather than asking isConnected(), which still says yes while Chrome is closing.
+        const failIfClosed = async () => {
+          const context = await browser.newContext().catch(() => undefined);
+          const page = await context?.newPage().catch(() => undefined);
+          if (!page) throw new Error('Chrome closed before the soak test finished.');
+          await context!.close();
+        };
+        // If Chrome dies, opening or closing a journey's page can fail with Chrome's whole log as the message.
+        const all = await inOrder(journeys, atOnce, soakOne).catch(async (err) => {
+          await failIfClosed();
+          throw err;
+        });
+        // When every journey was already open, they only leave notes, and nothing else would say so.
+        if (atOnce > 1 && all.some((m) => m.notes.length)) await failIfClosed();
         return {
           values: all.flatMap((m) => m.values),
           findings: all.flatMap((m) => m.findings),
